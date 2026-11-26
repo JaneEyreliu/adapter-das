@@ -73,6 +73,22 @@ def test_kill_vetoes_before_import_or_signature(setup, monkeypatch, choice):
     assert registry.get(bridge.OP) is None
 
 
+def test_empty_pcp_prefill_chunk_skips_both_local_kernels(setup, monkeypatch):
+    import torch
+    from hcu_adapter.kernels import mla_sparse_prefill_dtk
+
+    bridge, target, _, _ = setup
+    monkeypatch.setenv(bridge.MODE_VARIABLE, 'native')
+    monkeypatch.setattr(mla_sparse_prefill_dtk, 'try_prefill',
+                        lambda **kw: pytest.fail('empty local kernel launch'))
+    assert bridge.install()
+    q = torch.empty(0, 64, 512)
+    output = torch.empty_like(q)
+    assert target.rocm_sparse_attn_prefill(
+        q, torch.empty(1, 1, 512), torch.empty(0, 1, 128, dtype=torch.int32),
+        torch.empty(0, dtype=torch.int32), 1.0, 512, 448, 64, None, output) is None
+
+
 @pytest.mark.parametrize('extended_provider', [False, True])
 def test_native_preserves_original_and_registers(setup, monkeypatch, extended_provider):
     bridge, target, vendor, _ = setup

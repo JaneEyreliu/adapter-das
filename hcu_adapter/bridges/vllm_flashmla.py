@@ -190,12 +190,18 @@ def install():
             raise FlashMLACompatibilityError('native FlashMLA prefill explicitly requested but unavailable') from error
         # The BF16 path passes the original seven arguments. Newer vendor
         # versions also accept optional arguments for other input formats.
+        from torch import Tensor
         from hcu_adapter.kernels.mla_sparse_prefill_dtk import try_prefill
 
         def dispatch(q, kv, indices, topk_length, scale, head_dim, nope_head_dim,
                      rope_head_dim, attn_sink, output, ragged_indices,
                      ragged_indptr, kv_cache_dtype):
             _require_dispatch_healthy()
+            # A bounded replay chunk may contain no queries on this PCP rank.
+            # This op only writes the local output; neither backend needs to run.
+            if (isinstance(q, Tensor) and q.ndim == 3 and q.shape[0] == 0
+                    and isinstance(output, Tensor) and output.ndim == 3 and output.shape[0] == 0):
+                return None
             arguments = dict(q=q, kv=kv, indices=indices, topk_length=topk_length,
                 scale=scale, head_dim=head_dim, nope_head_dim=nope_head_dim,
                 rope_head_dim=rope_head_dim, attn_sink=attn_sink, output=output,
