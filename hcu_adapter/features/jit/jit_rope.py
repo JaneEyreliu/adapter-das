@@ -183,7 +183,7 @@ def _apply(root, register):
         detail="  __syncwarp();  // to avoid warp divergence",
     )
     applied += _apply_minimax(csrc, register)
-    LOG.warning(
+    LOG.info(
         "HCU adapter: JIT rope portability patch installed (%d edits + shim)",
         applied,
     )
