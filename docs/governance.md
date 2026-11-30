@@ -499,9 +499,13 @@ Adapter 不保存 Plugin backend 路径，正式 registry 发布与健康检查�
   [vLLM commit-fatal ABI](vllm-commit-fatal.md)。这是既有扩展宿主的启动故障
   处理，不新增算子、后端或执行能力；未显式请求 required 项且无 plugin wheel 时
   仍保持官方基线路径；
-- **宿主仲裁待改**：argv 无信号且双框架并存时 bootstrap 现静默取 sglang
-  （legacy-default）——应改为 loud fail 要求显式 `HCU_ADAPTER_HOST`，
-  在此之前两框架混装的节点必须显式设该变量。
+- **宿主仲裁只认启动线索（2026-11-30 定案，销"宿主仲裁待改"）**：bootstrap 按
+  显式 `HCU_ADAPTER_HOST` → 父进程经私有键传下的选择 → 启动命令（`python -m`
+  的模块名、console 名）→ 已加载模块 选至多一个宿主；**装了哪个包不再是线索**
+  （原"双框架并存且 argv 无信号时静默取 sglang"的 legacy-default 已移除）。
+  没有线索的进程——裸 `python`、`pip`、`pytest`、自写脚本、工具——不装桥、
+  不打日志、不加载 torch，与未装 adapter 相同；这类进程需要桥时显式设置
+  `HCU_ADAPTER_HOST`（CI/工具入口已显式化）。混装节点不再要求手设该变量。
 
 ### 7.3 维护闭环（官方单测 = 行为契约；统计 = 清理输入）
 

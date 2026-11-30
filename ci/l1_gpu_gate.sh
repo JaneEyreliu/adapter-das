@@ -129,6 +129,11 @@ export PYTHONUNBUFFERED=1
 JPROG="/tmp/hcu_jit_progress.$$.log"; export HCU_JIT_PROGRESS_LOG="$JPROG"
 : > "$JPROG"
 export PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"
+# The gate is a pytest and tools caller: nothing in those command lines names
+# a host, and the bootstrap no longer infers one from what is installed. Name
+# it once for every segment and child; a segment that must run unadapted says
+# so itself (env HCU_ADAPTER_HOST=none below).
+export HCU_ADAPTER_HOST=sglang
 # some gates exercise upstream classes (rotary etc.) -- mount the sglang
 # source the container actually serves from, when present. Both known
 # locations: validation-host-26 serves from /sglang-v0521; box16 clones under
@@ -191,9 +196,11 @@ run_seg() {  # name timeout_base cmd...
 # DTK platform runtime wants /var/log/hylog/ for its banner probe;
 # containers lack it -- create to silence the "Could not open" line
 # (harmless either way; image-side fix is the durable one).
+# l0 is structural: same host-less contract as the CPU workflow, and no
+# bridge install in the gate's own interpreter or in its subprocesses.
 mkdir -p /var/log/hylog 2>/dev/null || true
 
-run_seg l0      300  python3 ci/l0_gate.py
+run_seg l0      300  env HCU_ADAPTER_HOST=none python3 ci/l0_gate.py
 # CPU oracles import sgl_kernel only -- no sglang host surface, so the
 # interpreter skips the bridge install (~26 s of sglang import per cold
 # start, and with no host loaded the _cpu_process suites also skip their

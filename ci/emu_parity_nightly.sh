@@ -12,4 +12,6 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 export PYTHONPATH="${SGLANG_UP_TREE:-/home/up/python}:${ROOT}:${PYTHONPATH:-}"
+# pytest's command line names no host: the lane names the one under test.
+export HCU_ADAPTER_HOST=sglang
 exec python3 -m pytest tests/kernels -m emu_parity -vv --no-header "$@"

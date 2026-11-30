@@ -76,7 +76,7 @@ def test_cold_build_strips_pythonpath(cache_dir, tmp_path, monkeypatch):
     monkeypatch.setattr(subprocess, "run", fake_run)
     assert tw.install() is True
     assert "PYTHONPATH" not in captured["env"], "R-18: 构建子进程不得继承 PYTHONPATH"
-    assert detect_host(captured["cmd"], (), {"sglang", "vllm"}, captured["env"]) is None
+    assert detect_host(captured["cmd"], (), captured["env"]) is None
     assert os.environ["HCU_ADAPTER_HOST"] == "sglang"
     assert "--build-with-rocm" in captured["cmd"]
     assert any("libtorch_c_dlpack_addon_torch211-rocm.so" in a for a in captured["cmd"])
@@ -121,7 +121,7 @@ def test_build_window_disables_installed_editable_bootstrap(monkeypatch, explici
     with tw._CleanEnvPopen():
         kwargs = dict(env=parent) if explicit else {}
         assert subprocess.Popen([sys.executable, "helper.py"], **kwargs) == "child"
-    assert detect_host([sys.executable, "helper.py"], (), {"sglang", "vllm"}, captured["env"]) is None
+    assert detect_host([sys.executable, "helper.py"], (), captured["env"]) is None
     assert "PYTHONPATH" not in captured["env"]
     assert captured["env"]["HCU_PROBE"] == "keep"
     assert parent["HCU_ADAPTER_HOST"] == os.environ["HCU_ADAPTER_HOST"] == "auto"

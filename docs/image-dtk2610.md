@@ -207,11 +207,12 @@ RUN HCU_ADAPTER_HOST=none python3 -c "import tvm_ffi"
 ## 5. 安装后自检（pip 态五条，源码态四条见 bootstrap.md §7）
 
 ```bash
-# ① sitecustomize 生效（解释器启动即接管）
-python -c "import sys,os; assert os.environ.get('HCU_ADAPTER_HOST') is not None or True; \
-  import sgl_kernel; print('shadow at', sgl_kernel.__file__)"
-#    预期 路径含 site-packages/sgl_kernel/，且进程日志出现
-#    "HCU adapter bootstrap: host=..."（bootstrap.py:177）
+# ① sitecustomize 生效：只有以宿主身份启动才接管（启动命令是线索）。
+#    裸 python -c / pip 不装桥、不打日志、不加载 torch，不能再用来看 bootstrap 行。
+python -m sglang.launch_server --help >/dev/null 2>/tmp/lzg_boot.log; \
+  grep -m1 "HCU adapter bootstrap" /tmp/lzg_boot.log
+#    预期 "HCU adapter bootstrap: host=sglang source=argv"（infra/bootstrap.py install()）
+python -c "import sgl_kernel; print('shadow at', sgl_kernel.__file__)"   # 预期只有 shadow 路径一行
 
 # ② 双 dist 各就各位（影子内核 + 适配层两张都在、同名 dist 只此一份、路径是我们打包的）
 pip show sgl-kernel   | grep -E "^(Version|Location)"    # 预期 0.4.9+hcu.1
@@ -242,6 +243,11 @@ SGLANG_PLUGINS=none SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK=1 \
 | ③ | `['smg-servicer', 'smg-zmq', 'hcu']`（前两个来自第五批 smg-grpc-servicer 依赖，无害） |
 | ④ | `True True` |
 | ⑤ | 纯 adapter 格（SGLANG_PLUGINS=none）：端口 115 s 开放（JIT 热后二次启动）；`/generate` input_ids 返回 `GEN_OK [205, 145, 125, 213]`，EXIT=0 |
+
+**【2026-11-30 追记】① 的形态已变**：bootstrap 改为只认启动线索，"已安装 sglang"不再推导
+宿主（上表 ① 的 `source=availability` 回执随之消失）。① 现用 `python -m
+sglang.launch_server --help` 看回执 `host=sglang source=argv`；裸 `python -c`、`pip list`
+不再输出任何 adapter 行。
 
 **【实测已知问题】叠加态（不设 SGLANG_PLUGINS，plugin=hcu 自动装载）launch_server 首请求炸**：
 plugin 的 `mem_cache.common._req_radix_key` REPLACE hook 按 fork 语义调

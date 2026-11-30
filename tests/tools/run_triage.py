@@ -340,6 +340,9 @@ def main():
         ap.error(f"invalid stage(s) {bad}; choose from env,ops,layers,e2e,all")
     if a.url:
         os.environ["HCU_TRIAGE_URL"] = a.url
+    # The probes and pytest children are plain scripts: nothing in their
+    # command line names a host, so the triage names the one it exercises.
+    os.environ.setdefault("HCU_ADAPTER_HOST", "sglang")
 
     t0 = time.time()
     if "env" in stages:

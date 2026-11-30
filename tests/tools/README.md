@@ -5,6 +5,10 @@
 `tests/vendor` 的职责），本目录文件用 `python tests/tools/_xxx.py` /
 `bash tests/tools/_launch_xxx.sh` 直接跑。
 
+按路径启动的脚本不带启动线索，bootstrap 不按"装了哪些包"为它选宿主：需要宿主桥的
+门禁/探针显式带 `HCU_ADAPTER_HOST=sglang`（vLLM 探针带 `vllm`）运行。`run_triage.py`
+自己设置；`ci/l1_gpu_gate.sh` 门内统一导出，手工单跑见 `docs/bootstrap.md`。
+
 ## 命名语法（新文件必须遵守）
 
 | 前缀 | 语义 | 生命周期与纪律 |
@@ -16,7 +20,7 @@
 | 无前缀 | **工具**：跨任务长期工具（`run_triage.py` 精度四级定位、`run_model_suite.sh` 模型套件） | 文档化于 skills/hcu-adapter-dev/SKILL.md |
 
 每个新文件顶部必须有 docstring：干什么、怎么跑（含 HIP_VISIBLE_DEVICES /
-PYTHONPATH 等前置）。历史文件未补齐的，顺手改到哪个补哪个。
+PYTHONPATH、需要桥时的 `HCU_ADAPTER_HOST` 等前置）。历史文件未补齐的，顺手改到哪个补哪个。
 
 ## CI 引用关系
 

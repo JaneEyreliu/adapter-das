@@ -276,7 +276,6 @@ def test_real_vllm_bootstrap_common_logs_once_then_actual_runtime_preserves_poli
     monkeypatch.setenv("HCU_ADAPTER_HOST", "vllm")
     monkeypatch.setattr(bootstrap, "_installed_pid", None)
     monkeypatch.setattr(bootstrap, "_is_hip", lambda: True)
-    monkeypatch.setattr(bootstrap, "_available_hosts", lambda: {"vllm"})
     monkeypatch.setattr(bootstrap, "_loaded_module_names", lambda: ())
     monkeypatch.setenv(bootstrap.ACTIVE_HOST_ENV, "none")
     if mode != "default":

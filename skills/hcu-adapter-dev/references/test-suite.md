@@ -391,6 +391,11 @@ def test_xxx(...):
 选择对应宿主。不得把 SGLang 六参数 RMS 桥装到 vLLM 进程。
 从 `ci/`、`tools/` 或 `tests/tools/` 启动源码检查时，启动前把目标 checkout
 放入 `PYTHONPATH`，并核对 `hcu_adapter.__file__` 与 catalog 来源。
+bootstrap 只认启动线索（显式 `HCU_ADAPTER_HOST`、父进程传下的选择、
+`python -m` 模块名或 console 名、已加载模块），不再按已安装的包推断宿主：
+pytest、工具和自写脚本的命令行没有线索，不显式设置宿主就不装桥，这样的
+运行不能当作 adapter 行为的验证。`ci/l1_gpu_gate.sh` 已统一导出
+`HCU_ADAPTER_HOST=sglang`，需要裸跑的段自行覆盖为 `none`。
 `HOST=none` 只关闭桥安装，不阻止 sitecustomize 提前导入已安装的 Adapter；
 脚本运行后再改 sys.path 可能混用已缓存包。缺桥的 skip 单列，不能算设备通过。
 

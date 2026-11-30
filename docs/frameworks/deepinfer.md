@@ -18,7 +18,7 @@ export PYTHONPATH="$ADAPTER:$OFFICIAL${PYTHONPATH:+:$PYTHONPATH}"
 export HCU_CONFIG=/absolute/path/deepinfer.json
 ```
 
-多框架环境或通用 Python 启动器显式选择宿主，避免自动探测选到其他框架。`sitecustomize` 仅安装轻量 worker hook；重依赖在 engine 导入时、设备范围设置后安装。显式安装可使用：
+通用 Python 启动器（`python -c`、自写脚本、工具）不携带启动线索，bootstrap 不会为它们选宿主：需要适配时显式 `HCU_ADAPTER_HOST=deepinfer`。`sitecustomize` 仅安装轻量 worker hook；重依赖在 engine 导入时、设备范围设置后安装。显式安装可使用：
 
 ```python
 from hcu_adapter.bridges.deepinfer import install_runtime

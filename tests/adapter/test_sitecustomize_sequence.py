@@ -271,6 +271,7 @@ def test_install_smoke_and_dump_wiring():
             "  'mqa_src': d['env'].get('HCU_MQA_LOGITS_IMPL', {}).get('source'),\n"
             "}))\n",
             extra_env={"HCU_ADAPTER_DUMP": dump,
+                       "HCU_ADAPTER_HOST": "sglang",  # ``python -c`` names no host
                        "HCU_MQA_LOGITS_IMPL": "triton"})
         assert p.returncode == 0, p.stderr[-800:]
         line = next((l for l in p.stdout.splitlines() if l.startswith("RESULT ")),

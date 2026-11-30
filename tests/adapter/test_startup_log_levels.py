@@ -237,7 +237,7 @@ def _arm_install(monkeypatch, *, child, raw):
         "hcu_adapter.bridges.sglang": Bridge("sglang"),
     }
     monkeypatch.setattr(bootstrap, "_is_hip", lambda: True)
-    monkeypatch.setattr(bootstrap, "_available_hosts", lambda: {"sglang"})
+    monkeypatch.setattr(bootstrap.sys, "orig_argv", ["python3", "-m", "sglang.launch_server"])
     monkeypatch.setattr(bootstrap, "_loaded_module_names", lambda: ())
     monkeypatch.setattr(bootstrap.importlib, "import_module", lambda name: modules[name])
     monkeypatch.setattr(bootstrap, "_installed_pid", None)
@@ -271,7 +271,7 @@ def test_summary_is_printed_once_per_service(monkeypatch, caplog, child, raw, pr
     assert seen == ["common", "sglang"]
     assert bootstrap.is_spawned_child() is child
     # the per-process bootstrap line stays in every process
-    assert f"host=sglang source={'inherited' if child else 'availability'}" in caplog.text
+    assert f"host=sglang source={'inherited' if child else 'argv'}" in caplog.text
     assert ("HCU adapter env:" in caplog.text) is printed
     assert ("HCU adapter runtime:" in caplog.text) is printed
 

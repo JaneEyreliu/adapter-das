@@ -331,6 +331,7 @@ bash ci/l1_gpu_gate.sh 6                # 或指定卡号
 ```bash
 export PYTHONPATH=/work:/work/official-sglang/python    # 部分门禁需上游源码
 export HIP_VISIBLE_DEVICES=$N CUDA_VISIBLE_DEVICES=$N    # 圈一张空卡
+export HCU_ADAPTER_HOST=sglang    # pytest 与按路径启动的门禁没有启动线索；l1_gpu_gate.sh 门内也是这一行
 
 python3 -m pytest tests/test_ops_cpu.py -q              # 纯 torch 契约层
 python3 -m pytest tests/kernels tests/adapter -q        # triton 数值 vs 参照
