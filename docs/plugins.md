@@ -62,3 +62,11 @@
   `tests/tools/`；**不在本文档写长篇过程**。
 - 新增项必须过 §0 判定规则至少一条，且带"现状账"（今天怎么活下来的、
   代价多少）——与 operator-requests 的最小合格线同构。
+
+## SGLang DFLY 采样启动发布（2026-12-01）
+
+sampling 桥在启动阶段准备原生 renorm/tree provider 及 dflash_utils 消费者，再一次性登记和发布。按原函数 identity 修复已载入 sglang 模块的 top_k/top_p 单数及复数别名，并精确识别本 adapter 的 Missing 类中同库同符号的独立占位对象，保留外部 owner；HCU 的 dflash 专用空 sampler 槽位绑定已有 target-only Triton 实现，仅对应有效 sampler 与可调用 renorm 时刷新 availability。其他 None 槽位不参与扫描。重复安装、四个登记失败点、发布中断及外部 owner 回归位于 tests/adapter/test_sglang_leaf_publication.py；普通 CPU double 不证明模型或多 rank 采样结果。
+
+概率过滤及 DFLY 请求准入归 plugin；本桥不增加概率算法或修改 SGLang 源码，也不在 Hook 应用后延迟换绑。组合使用 plugin feat/hy4 的采样适配，HCU 数值/Graph 与实际模型验证分别记录。未变更原生 C++/HIP，保留现有同容器构建产物；编译文件不进入提交。
+
+S3 原生采样组合复核：adapter-first 启动发布后运行 verifier，8192 次采样通过，被过滤 token 未被采样，最大概率绝对误差约 0.00874（阈值 0.018）；此为采样组件验证。

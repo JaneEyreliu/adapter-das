@@ -18,6 +18,7 @@ def install():
 
     import flashinfer.sampling as sampling
 
+    from hcu_adapter._base import Missing
     from hcu_adapter.infra import registry
     from ._publication import Binding, publish
 
@@ -28,6 +29,7 @@ def install():
 
     module = importlib.import_module("sglang.kernels.ops.speculative.sampling")
     original = module.tree_speculative_sampling_target_only
+    dflash = importlib.import_module("sglang.srt.speculative.dflash_utils")
     grammar = _prepare_grammar_bitmask()
     bindings = [] if grammar is None else [grammar]
 
@@ -35,6 +37,7 @@ def install():
         ("top_k_renorm_probs", top_k_renorm_probs),
         ("top_p_renorm_probs", top_p_renorm_probs),
     )
+    originals = {name: getattr(sampling, name) for name, _ in renormalizers}
     for name, implementation in renormalizers:
         bindings.append(Binding.prepare(sampling, name, implementation))
     for name, loaded in list(sys.modules.items()):
@@ -44,6 +47,29 @@ def install():
                     loaded, "tree_speculative_sampling_target_only",
                     tree_speculative_sampling_target_only,
                 ))
+            for plural, implementation in renormalizers:
+                for alias in (plural, plural[:-1]):
+                    value = vars(loaded).get(alias)
+                    if value is originals[plural] or (
+                        type(value) is Missing
+                        and value._lib == "flashinfer"
+                        and value._name == f"flashinfer.sampling.{plural}"
+                    ):
+                        bindings.append(Binding.prepare(loaded, alias, implementation))
+    dflash_sampler = getattr(dflash, "tree_speculative_sampling_target_only", None)
+    if dflash_sampler is None and dflash.is_hip():
+        bindings.append(Binding.prepare(
+            dflash, "tree_speculative_sampling_target_only",
+            tree_speculative_sampling_target_only,
+        ))
+    if (
+        dflash_sampler is original
+        or dflash_sampler is tree_speculative_sampling_target_only
+        or (dflash_sampler is None and dflash.is_hip())
+    ) and all(callable(getattr(dflash, name, None)) for name in (
+        "top_k_renorm_prob", "top_p_renorm_prob",
+    )):
+        bindings.append(Binding.prepare(dflash, "_DFLASH_SAMPLING_VERIFY_AVAILABLE", True))
 
     def register():
         if grammar is not None:
