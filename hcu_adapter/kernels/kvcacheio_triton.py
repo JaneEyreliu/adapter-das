@@ -18,8 +18,8 @@ def _copy_rows(
     tile = tl.program_id(2)
     s = tl.load(src + layer) if SRC_TABLE else src
     d = tl.load(dst + layer) if DST_TABLE else dst
-    s = s.to(tl.pointer_type(tl.uint8))
-    d = d.to(tl.pointer_type(tl.uint8))
+    s = s.to(tl.uint64).to(tl.pointer_type(tl.uint8))
+    d = d.to(tl.uint64).to(tl.pointer_type(tl.uint8))
     si = tl.load(src_indices + row).to(tl.int64)
     di = tl.load(dst_indices + row).to(tl.int64)
     offset = tile * BLOCK + tl.arange(0, BLOCK)
@@ -56,6 +56,11 @@ def copy_rows(
         raise ValueError("HiCache row bytes and layer count must be nonnegative")
     if not src_indices.numel() or not row_bytes or not num_layers:
         return
+    for pointers, is_table in ((src, src_table), (dst, dst_table)):
+        if not is_table and (
+            not isinstance(pointers, int) or not 0 < pointers < (1 << 64)
+        ):
+            raise ValueError("HiCache non-empty transfers require valid device-accessible addresses")
     with torch.cuda.device(src_indices.device):
         _copy_rows[(src_indices.numel(), num_layers, triton.cdiv(row_bytes, 4096))](
             src, dst, src_indices, dst_indices,

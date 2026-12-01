@@ -70,3 +70,11 @@ sampling 桥在启动阶段准备原生 renorm/tree provider 及 dflash_utils �
 概率过滤及 DFLY 请求准入归 plugin；本桥不增加概率算法或修改 SGLang 源码，也不在 Hook 应用后延迟换绑。组合使用 plugin feat/hy4 的采样适配，HCU 数值/Graph 与实际模型验证分别记录。未变更原生 C++/HIP，保留现有同容器构建产物；编译文件不进入提交。
 
 S3 原生采样组合复核：adapter-first 启动发布后运行 verifier，8192 次采样通过，被过滤 token 未被采样，最大概率绝对误差约 0.00874（阈值 0.018）；此为采样组件验证。
+
+## HiCache Index-K 回载地址检查（2026-12-01，组件验证）
+
+kvcacheio_triton 的标量源/目标地址先转为 uint64 再转指针，非空操作拒绝零地址及超出 64 位范围的地址，空操作保留原提前返回行为。紧凑 Index-K 列表与模型层号的映射、CP 存储归属由 plugin 的 hicache_pool_fix 负责；本地址检查不将错误层映射降级为可执行拷贝。未改原生 C++/HIP 或 SGLang 核心。tests/adapter/test_kvcacheio_addresses.py 覆盖无效源/目标地址、空操作及无符号 64 位地址传递，共 10 项通过。
+
+S5 后续组件验证：地址保护、两种布局的 16 组实际缓存往返及 packed draft 回载通过，adapter/plugin L0 均通过。该结果只覆盖拷贝与层映射，不外推模型精度或端到端性能。验证使用默认 USERPTR 环境和原始候选 kernel，未增加同步或写透。
+
+S3 HiCache 组件复核：8 项通过、两种布局共 16 组缓存往返逐字节一致。该结果不替代完整 PD 模型精度与性能验证。
