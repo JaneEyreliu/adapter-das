@@ -69,12 +69,13 @@ SERVICE_STATE = {
 # Never marked, and never an "installed" confirmation (those are INFO and need
 # HCU_ADAPTER_LOG=info).
 PER_PROCESS = {
+    "hy4_flash_ops/hy4_ihc.py _hpc_ihc_op HY4 iHC: hpc.%s is instantiated for hc_m",
+    "hy4_flash_ops/hy4_ihc.py _hpc_ihc_op HY4 iHC: hpc.%s is unavailable on sm%s%s",
     "_base.py __mro_entries__ HCU adapter: '%s' missing from %s -- sub",
     "bridges/sglang_aiter_ar.py install HCU adapter: aiter custom all-reduce ref",
     "bridges/sglang_deep_ep.py install dropped unmapped kwargs: %s",
     "bridges/sglang_deep_ep.py install x_global_scale dropped on bf16 dispatch ",
     "bridges/sglang_deep_gemm.py install HCU DeepGEMM bridge: wrapper re-import s",
-    "bridges/sglang_diffusion_numerics.py warn_unsupported_arches HCU adapter: skipping SGLang diffusion F",
     "bridges/sglang_fa_vendor.py install FA-BRIDGE kvcache: nonNone=%s causal=%s",
     "bridges/sglang_layer_audit.py install HCU adapter: layer audit installed -> %s",
     "bridges/sglang_native_ops_gate.py install %s",
@@ -101,9 +102,6 @@ PER_PROCESS = {
     "features/dsa/dsa_mqa_logits_emu.py _warn_once msg",
     "features/dsv4/dsv4_silu_fused_quant.py _hcu_silu_fused_quant HCU silu fused-quant route MISS (once): ",
     "features/gdn/gdn_cutedsl_fallback.py install HCU adapter: gdn CuTeDSL fallback skippe",
-    "hook_aliases.py install HCU hook alias optimization: native help",
-    "hook_aliases.py install HCU hook alias optimization: source chan",
-    "hook_aliases.py install HCU hook alias optimization: unsupported",
     "infra/bootstrap.py install HCU adapter bootstrap: host=%s source=%s",
     "infra/hcu_env.py log_summary 'HCU adapter env: ' + ' '.join(parts)",
     "infra/hcu_env.py log_summary HCU adapter dump: %s",
