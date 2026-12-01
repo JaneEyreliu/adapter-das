@@ -132,7 +132,7 @@ def test_known_values_and_empty_rows(selector_device):
     actual = kernel._selectors(dense.to(selector_device), lengths.to(selector_device),
                                None, None, 3, 31)
     expected = torch.full((3, 1, 64), -1, dtype=torch.int32, device=selector_device)
-    expected[0, 0, :4] = torch.tensor([2, 7, 7, 30], dtype=torch.int32,
+    expected[0, 0, :4] = torch.tensor([7, 7, 2, 30], dtype=torch.int32,
                                      device=selector_device)
     assert torch.equal(actual[0], expected)
     assert torch.equal(actual[1], torch.tensor([4, 0, 0], dtype=torch.int32,

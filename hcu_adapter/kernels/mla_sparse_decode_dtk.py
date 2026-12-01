@@ -68,8 +68,8 @@ def _selectors(dense, lengths, flat, indptr, rows, num_slots):
 def _selectors_eager(dense, lengths, flat, indptr, rows, num_slots):
     """CSR to padded dense, then compact invalid slots before vendor lengths.
 
-    Never read indptr[-1] or any dynamic length on the host. Keep duplicate
-    slots, and use the actual indptr offsets rather than reshaping CSR storage.
+    Keep duplicates and the metadata's logical order. Sorting by physical slot
+    changes the vendor's reduction order when equivalent KV uses new pages.
     """
     if flat is not None:
         width = flat.numel() // rows
@@ -88,11 +88,11 @@ def _selectors_eager(dense, lengths, flat, indptr, rows, num_slots):
         live = columns[None, :] < lengths[:, None]
     valid = live & (dense >= 0) & (dense < num_slots)
     counts = valid.sum(-1, dtype=torch.int32)
-    sentinel = torch.iinfo(torch.int32).max
-    compact = torch.where(valid, dense, sentinel).sort(dim=-1).values
+    order = (~valid).to(torch.int32).argsort(dim=-1, stable=True)
+    compact = dense.masked_fill(~valid, -1).gather(-1, order)
     padded_width = max(64, (width + 63) // 64 * 64)
     padded = torch.full((rows, 1, padded_width), -1, dtype=torch.int32, device=dense.device)
-    padded[:, 0, :width] = torch.where(compact == sentinel, -1, compact)
+    padded[:, 0, :width] = compact
     return padded, counts
 
 

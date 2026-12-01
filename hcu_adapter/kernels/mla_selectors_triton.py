@@ -1,11 +1,11 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
-"""Adapter-owned sparse selector preparation; preserve the eager sort order.
+"""Prepare sparse decode selectors in the metadata's logical order.
 
 Native sparse decode imports this module for opted-in, bounded CUDA inputs.
-One fused program per row handles preparation, sorting and padded output.
+One fused program per row handles validation, compaction and padded output.
 Outside the fusion envelope, the three-step path uses a preparation kernel,
-``torch.sort`` and a padded-output kernel. ``_FastLaunch`` optionally replays
+stable compaction and a padded-output kernel. ``_FastLaunch`` optionally replays
 compiled launches after the first dispatch.
 """
 from __future__ import annotations
@@ -81,9 +81,6 @@ def _empty_selectors(padded, counts, BLOCK: tl.constexpr):
     tl.store(counts + row, 0)
 
 
-_SENTINEL = tl.constexpr(2147483647)
-
-
 @triton.jit
 def _selectors_fused(
     values, indptr, lengths, padded, counts,
@@ -92,13 +89,7 @@ def _selectors_fused(
     WIDTH: tl.constexpr, CAPACITY: tl.constexpr, NUM_SLOTS: tl.constexpr,
     IS_CSR: tl.constexpr, BLOCK: tl.constexpr, PADDED_WIDTH: tl.constexpr,
 ):
-    """Prepare, sort ascending and pad one row in a single program.
-
-    Same result as ``_prepare_selectors`` followed by ``selected.sort(dim=-1)``
-    and ``_write_padded``: sorting equal ids is order-free and every sentinel
-    becomes -1, so one ascending bitonic sort reproduces the torch result bit
-    for bit while dropping two launches and the ``(rows, width)`` intermediate.
-    """
+    """Compact valid slots in input order and write the padded row."""
     row = tl.program_id(0).to(tl.int64)
     col = tl.arange(0, BLOCK).to(tl.int64)
     inside = col < WIDTH
@@ -117,10 +108,13 @@ def _selectors_fused(
                         mask=inside, other=-1)
         live = inside & (col < length)
     valid = live & (value >= 0) & (value.to(tl.int64) < NUM_SLOTS)
-    ids = tl.sort(tl.where(valid, value, _SENTINEL))
-    tl.store(padded + row * PADDED_WIDTH + col,
-             tl.where(ids == _SENTINEL, -1, ids), mask=col < PADDED_WIDTH)
-    tl.store(counts + row, tl.sum(valid.to(tl.int32), axis=0))
+    valid_int = valid.to(tl.int32)
+    through_col = tl.cumsum(valid_int, axis=0)
+    count = tl.sum(valid_int, axis=0)
+    dest = tl.where(valid, through_col - 1, count + col - through_col)
+    tl.store(padded + row * PADDED_WIDTH + dest,
+             tl.where(valid, value, -1), mask=col < PADDED_WIDTH)
+    tl.store(counts + row, count)
 
 
 def _fast_launch_enabled():
@@ -282,7 +276,7 @@ def selectors(dense, lengths, flat, indptr, rows, num_slots, *, fused=True):
         indptr = values
         lengths_arg = lengths
     padded_width = max(64, (width + 63) // 64 * 64)
-    # tl.sort needs a power-of-two block that also covers the padded row.
+    # Compaction covers the complete padded row.
     block = max(triton.next_power_of_2(width),
                 triton.next_power_of_2(padded_width))
     with torch.cuda.device(values.device):
@@ -307,7 +301,8 @@ def selectors(dense, lengths, flat, indptr, rows, num_slots, *, fused=True):
             width, capacity, num_slots, is_csr,
             triton.next_power_of_2(width),
         ), 5)
-        compact = selected.sort(dim=-1).values
+        order = (selected == 2147483647).to(torch.int32).argsort(dim=-1, stable=True)
+        compact = selected.gather(-1, order)
         _WRITE_LAUNCH((rows,), (
             compact, padded, width, padded_width,
             triton.next_power_of_2(padded_width),

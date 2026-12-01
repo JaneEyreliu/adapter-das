@@ -1,14 +1,6 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
-"""Fused single-kernel selector preparation (sglang-das 2026-09..11 port).
-
-The window's HCU PRs collapse a torch-side top-k/sort + fill sequence into one
-op (``f65889360f`` ragged top-k transform, ``da3925587d`` compact top-k).  The
-adapter-side equivalent is: ``_prepare_selectors`` -> ``selected.sort`` ->
-``_write_padded`` becomes one program that masks, sorts ascending and writes
-the padded row.  The output must stay bit-identical, and shapes outside the
-measured envelope must still take the three-step path.
-"""
+"""Fused selector compaction matches the three-step path in logical order."""
 import pytest
 import torch
 

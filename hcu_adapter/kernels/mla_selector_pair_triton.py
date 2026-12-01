@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Independent sparse selector banks in one grid; exact native sort/counts."""
+"""Compact both sparse selector banks in one grid, preserving logical order."""
 import torch
 import triton
 import triton.language as tl
