@@ -85,6 +85,28 @@ BACKEND_CATALOG = {
             "hcu": {"status": "candidate", "note": "Default on eligible gfx938 native eager V4.1 PCP; 64-dimension tail"},
         },
     },
+    "hook_alias_propagation": {
+        "var": None,
+        "vars": {
+            "fast": {
+                "HCU_HOOK_ALIAS_FAST": "1"
+            },
+            "stock": {
+                "HCU_HOOK_ALIAS_FAST": "0"
+            }
+        },
+        "summary": "SGLang from-import alias propagation",
+        "backends": {
+            "fast": {
+                "status": "production",
+                "note": "CPython CPU identity scan behind the known source fingerprint; falls back to stock when unsupported"
+            },
+            "stock": {
+                "status": "validated",
+                "note": "Official full namespace scan; rollback path"
+            }
+        }
+    },
     "cuda_graph": {
         "var": None,
         "summary": "HIP driver guard for breakable prefill graph capture",
