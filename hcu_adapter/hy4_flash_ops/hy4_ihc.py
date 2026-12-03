@@ -738,6 +738,16 @@ _IHC_DOT_BLOCK_K = 128
 _IHC_DOT_POST_CONFIG = (64, 256, 8)  # (BLOCK_T, BLOCK_K, num_warps)
 
 
+
+@functools.lru_cache(maxsize=None)
+def _ihc_medium_arch(device):
+    return getattr(torch.cuda.get_device_properties(device), "gcnArchName", "").startswith("gfx938")
+
+
+def ihc_boundary_fusion_supported(num_tokens, device):
+    return 0 <= num_tokens <= 16 or (16 < num_tokens <= 64 and _ihc_medium_arch(device))
+
+
 def ihc_fuses_out_norm(num_tokens: int) -> bool:
     """Whether `hy4_ihc_post_pre_norm` can take the output RMSNorm for this many
     tokens."""
@@ -776,13 +786,20 @@ def hy4_ihc_post_pre_norm(
     if T == 0:
         return residual, y, next_post
 
+    medium = (
+        16 < T <= 64 and hc_mult == 4 and hidden_size == 6144
+        and residual.dtype == torch.bfloat16 and out_norm_weight is None
+        and ihc_boundary_fusion_supported(T, residual.device)
+    )
     token_blocked = T >= _IHC_TOKEN_BLOCKED_MIN_T
     if out_norm_weight is not None and (output is None or token_blocked):
         raise ValueError("the output RMSNorm is fused only into a small-batch post")
     use_dot = (
-        T >= _IHC_DOT_MIN_T and 2 * hc_mult <= 16 and residual.dtype == torch.bfloat16
+        (medium or T >= _IHC_DOT_MIN_T) and 2 * hc_mult <= 16 and residual.dtype == torch.bfloat16
     )
-    if use_dot:
+    if medium:
+        block_k = 128
+    elif use_dot:
         block_k = _IHC_DOT_POST_CONFIG[1] if output is not None else _IHC_DOT_BLOCK_K
     else:
         block_k = _IHC_TOKEN_BLOCK_K if token_blocked else 1024
@@ -804,12 +821,12 @@ def hy4_ihc_post_pre_norm(
     if output is not None:
         new_residual = torch.empty_like(residual)
         block_t = (
-            _IHC_DOT_POST_CONFIG[0]
+            32 if medium else _IHC_DOT_POST_CONFIG[0]
             if use_dot
             else (_IHC_TOKEN_BLOCK_T if token_blocked else 1)
         )
         warps = (
-            _IHC_DOT_POST_CONFIG[2]
+            4 if medium else _IHC_DOT_POST_CONFIG[2]
             if use_dot
             else (_IHC_TOKEN_WARPS if token_blocked else 8)
         )
@@ -833,15 +850,15 @@ def hy4_ihc_post_pre_norm(
         )
     else:
         new_residual = residual
-        if token_blocked:
-            block_t = _IHC_DOT_BLOCK_T if use_dot else _IHC_TOKEN_BLOCK_T
+        if token_blocked or medium:
+            block_t = 32 if medium else (_IHC_DOT_BLOCK_T if use_dot else _IHC_TOKEN_BLOCK_T)
             _hy4_ihc_pre_stage1_tokens[(triton.cdiv(T, block_t), nsplit)](
                 residual,
                 hc_fn,
                 part,
                 T,
                 BLOCK_T=block_t,
-                num_warps=_IHC_TOKEN_WARPS,
+                num_warps=4 if medium else _IHC_TOKEN_WARPS,
                 USE_DOT=use_dot,
                 **common,
             )
@@ -849,7 +866,9 @@ def hy4_ihc_post_pre_norm(
             _hy4_ihc_pre_stage1[(T, nsplit)](
                 residual, hc_fn, part, num_warps=8, **common
             )
-    _hy4_ihc_pre_stage2_norm[(T,)](
+    stage2 = _hy4_ihc_pre_stage2_norm_parallel if medium else _hy4_ihc_pre_stage2_norm
+    extra = {"BLOCK_S": triton.next_power_of_2(nsplit)} if medium else {}
+    stage2[(T,)](
         new_residual,
         part,
         hc_scale,
@@ -868,8 +887,77 @@ def hy4_ihc_post_pre_norm(
         norm_eps=norm_eps,
         hc_eps=hc_eps,
         rms_eps=rms_eps,
+        **extra,
         num_warps=8,
         enable_fp_fusion=False,
     )
     return new_residual, y, next_post
+
+
+
+@triton.jit
+def _hy4_ihc_pre_stage2_norm_parallel(
+    x_ptr,
+    part_ptr,
+    scale_ptr,
+    base_ptr,
+    w_ptr,
+    y_ptr,
+    post_ptr,
+    hidden_size: tl.constexpr,
+    K_TOTAL: tl.constexpr,
+    HC_MULT: tl.constexpr,
+    HC_POW2: tl.constexpr,
+    NSPLIT: tl.constexpr,
+    PART_STRIDE: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    magnitude: tl.constexpr,
+    norm_eps: tl.constexpr,
+    hc_eps: tl.constexpr,
+    rms_eps: tl.constexpr,
+    BLOCK_S: tl.constexpr = 32,
+):
+    pid_t = tl.program_id(0).to(tl.int64)
+    m_idx = tl.arange(0, HC_POW2)
+    m_mask = m_idx < HC_MULT
+
+    row = part_ptr + pid_t * NSPLIT * PART_STRIDE
+    split = tl.arange(0, BLOCK_S)
+    channels = tl.arange(0, 16)
+    values = tl.load(
+        row + split[:, None] * PART_STRIDE + channels[None, :],
+        (split < NSPLIT)[:, None] & (channels < PART_STRIDE)[None, :],
+        other=0.0,
+    )
+    totals = tl.sum(values, axis=0)
+    sumsq = tl.sum(tl.where(channels == 0, totals, 0.0), axis=0)
+    mix_pre = tl.sum(tl.where(channels[None, :] == (1 + m_idx)[:, None], totals[None, :], 0.0), axis=1)
+    mix_post = tl.sum(tl.where(channels[None, :] == (1 + HC_POW2 + m_idx)[:, None], totals[None, :], 0.0), axis=1)
+
+    rsqrt = tl.rsqrt(sumsq / K_TOTAL + norm_eps)
+    scale_pre = tl.load(scale_ptr)
+    scale_post = tl.load(scale_ptr + 1)
+    base_pre = tl.load(base_ptr + m_idx, mask=m_mask, other=0.0)
+    base_post = tl.load(base_ptr + HC_MULT + m_idx, mask=m_mask, other=0.0)
+    pre = tl.sigmoid(mix_pre * rsqrt * scale_pre + base_pre) + hc_eps
+    post = magnitude * tl.sigmoid(mix_post * rsqrt * scale_post + base_post) + hc_eps
+    tl.store(post_ptr + pid_t * HC_MULT + m_idx, post, mask=m_mask)
+
+    x_row = x_ptr + pid_t * K_TOTAL
+    d_offs = tl.arange(0, BLOCK_D)
+    d_mask = d_offs < hidden_size
+    y = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    for m in tl.static_range(HC_MULT):
+        x_m = tl.load(x_row + m * hidden_size + d_offs, mask=d_mask, other=0.0)
+        pre_m = tl.sum(tl.where(m_idx == m, pre, 0.0), axis=0)
+        y += pre_m * x_m.to(tl.float32)
+    # The unfused path rounds the iHC output before the norm reads it.
+    y = y.to(y_ptr.dtype.element_ty).to(tl.float32)
+    inv = tl.rsqrt(tl.sum(y * y, axis=0) / hidden_size + rms_eps)
+    w = tl.load(w_ptr + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+    tl.store(
+        y_ptr + pid_t * hidden_size + d_offs,
+        (y * inv * w).to(y_ptr.dtype.element_ty),
+        mask=d_mask,
+    )
 
