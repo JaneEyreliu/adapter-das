@@ -329,14 +329,33 @@ def flash_mla_with_kvcache(
     kv_format=None,
     **_ignored,
 ):
-    if indices is not None and kv_format == "V32_NO_ROPE":
-        if any(x is not None for x in (descale_q, descale_k, attn_sink, extra_k_cache)):
-            raise NotImplementedError("V32_NO_ROPE sparse MLA does not support external scales, sinks or extra pools")
-        from sgl_kernel.flash_mla_fp8_emu import sparse_decode
+    if indices is not None:
+        # Packed-E4M3 cache reached through the sparse decode form. The vendor
+        # kernel takes `is_fp8_kvcache=True` and infers the row layout from the
+        # cache width; mirror that here so callers need not pass kv_format
+        # (the HCU DSA backend does not). 656 = V32 (64-wide BF16 rope tail),
+        # 528 = V32_NO_ROPE; 584-byte DSV4 V4 rows fall through to the
+        # `block_table=None` branch below.
+        fmt = kv_format
+        if fmt is None and k_cache.element_size() == 1:
+            fmt = {656: "V32", 528: "V32_NO_ROPE"}.get(k_cache.shape[-1])
+        if fmt in ("V32", "V32_NO_ROPE"):
+            if any(x is not None for x in (descale_q, descale_k, extra_k_cache)):
+                raise NotImplementedError(
+                    f"{fmt} sparse MLA does not support external scales or extra pools"
+                )
+            from sgl_kernel.flash_mla_fp8_emu import sparse_decode
 
-        return sparse_decode(
-            q, k_cache, indices, head_dim_v, softmax_scale, topk_length, kv_format
-        )
+            return sparse_decode(
+                q,
+                k_cache,
+                indices,
+                head_dim_v,
+                softmax_scale,
+                topk_length,
+                fmt,
+                attn_sink,
+            )
     if block_table is None:
         # DSV4 sparse core-attention: token-level indices, fp8 V4-layout
         # pools (deepseek_v4_backend._forward_attention). tile scheduler /

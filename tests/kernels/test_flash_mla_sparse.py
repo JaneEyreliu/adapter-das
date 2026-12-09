@@ -193,5 +193,148 @@ def test_sparse_emu_empty_rows():
     assert o.shape == (0, 4, 512) and o.dtype == torch.bfloat16
     assert lse.shape == (0, 4) and lse.dtype == torch.float32
 
+
+def _pack_v32_fp8_cache(nope_fp8, scales_fp32, rope_bf16=None):
+    parts = [
+        nope_fp8.view(torch.uint8),
+        scales_fp32.contiguous().view(torch.uint8),
+    ]
+    if rope_bf16 is not None:
+        parts.append(rope_bf16.contiguous().view(torch.uint8))
+    return torch.cat(parts, dim=-1)
+
+
+def _v32_sparse_decode_ref(
+    q, nope_fp8, scales_fp32, rope_bf16, indices, head_dim_v, scale, topk_length=None, attn_sink=None
+):
+    bs, seqlen, heads, _ = q.shape
+    k_nope = (nope_fp8.float().reshape(*nope_fp8.shape[:-1], 4, 128) * scales_fp32[..., None]).flatten(-2)
+    k_full = torch.cat([k_nope, rope_bf16.float()], dim=-1) if rope_bf16 is not None else k_nope
+    k_flat = k_full.reshape(-1, k_full.shape[-1])
+    outs, lses = [], []
+    for b in range(bs):
+        b_outs, b_lses = [], []
+        for s in range(seqlen):
+            idx = indices[b, s].long()
+            valid = idx >= 0
+            if topk_length is not None:
+                valid = valid & (torch.arange(idx.numel()) < int(topk_length[b]))
+            safe = torch.where(valid, idx, 0)
+            k = k_flat[safe]
+            logits = torch.matmul(q[b, s].float(), k.transpose(0, 1)) * scale
+            logits = logits.masked_fill(~valid[None, :], float("-inf"))
+            real_lse = torch.logsumexp(logits, dim=-1)
+            probs = torch.softmax(logits, dim=-1) if valid.any() else torch.zeros_like(logits)
+            lse = real_lse
+            if attn_sink is not None:
+                sink = attn_sink.reshape(-1).float()
+                if sink.numel() == 1:
+                    sink = sink.expand(heads)
+                lse = torch.logaddexp(real_lse, sink)
+                probs = probs * torch.exp(real_lse - lse)[:, None]
+            b_outs.append(torch.matmul(probs, k[:, :head_dim_v]).to(q.dtype))
+            b_lses.append(lse)
+        outs.append(torch.stack(b_outs, dim=0))
+        lses.append(torch.stack(b_lses, dim=1))
+    return torch.stack(outs, dim=0), torch.stack(lses, dim=0)
+
+
+def test_fp8_v32_auto_infer_and_rope_tail():
+    from sgl_kernel.flash_mla import flash_mla_with_kvcache
+
+    g = torch.Generator().manual_seed(7)
+    pages, page_size = 3, 16
+    bs, seqlen, heads, nope_dim, rope_dim, d_v = 2, 1, 8, 512, 64, 512
+    nope_fp8 = torch.randn(pages, page_size, 1, nope_dim, generator=g).to(torch.float8_e4m3fn)
+    scales = torch.rand(pages, page_size, 1, 4, generator=g) * 0.5 + 0.1
+    rope = torch.randn(pages, page_size, 1, rope_dim, generator=g).to(torch.bfloat16)
+    k_cache = _pack_v32_fp8_cache(nope_fp8, scales, rope)
+    assert k_cache.shape[-1] == 656
+
+    q = torch.randn(bs, seqlen, heads, nope_dim + rope_dim, generator=g).to(torch.bfloat16)
+    indices = torch.tensor([[[0, 5, 17, 31, -1, -1]], [[2, 19, 40, -1, -1, -1]]], dtype=torch.int32)
+    scale = (nope_dim + rope_dim) ** -0.5
+
+    out, lse = flash_mla_with_kvcache(
+        q=q, k_cache=k_cache, block_table=None, cache_seqlens=None,
+        head_dim_v=d_v, softmax_scale=scale, indices=indices, kv_format=None,
+    )
+    ref_out, ref_lse = _v32_sparse_decode_ref(q, nope_fp8, scales, rope, indices, d_v, scale)
+    assert out.shape == (bs, seqlen, heads, d_v) and lse.shape == (bs, heads, seqlen)
+    assert (out.float() - ref_out.float()).abs().max().item() < 2e-2
+    assert (lse - ref_lse).abs().max().item() < 1e-4
+
+
+def test_fp8_v32_attn_sink_scalar_and_per_head():
+    from sgl_kernel.flash_mla import flash_mla_with_kvcache
+
+    g = torch.Generator().manual_seed(11)
+    pages, page_size = 2, 16
+    bs, seqlen, heads, nope_dim, rope_dim, d_v = 2, 1, 8, 512, 64, 512
+    nope_fp8 = torch.randn(pages, page_size, 1, nope_dim, generator=g).to(torch.float8_e4m3fn)
+    scales = torch.rand(pages, page_size, 1, 4, generator=g) * 0.5 + 0.1
+    rope = torch.randn(pages, page_size, 1, rope_dim, generator=g).to(torch.bfloat16)
+    k_cache = _pack_v32_fp8_cache(nope_fp8, scales, rope)
+
+    q = torch.randn(bs, seqlen, heads, nope_dim + rope_dim, generator=g).to(torch.bfloat16)
+    indices = torch.tensor([[[1, 3, 7, 15]], [[0, 4, 8, -1]]], dtype=torch.int32)
+    topk_length = torch.tensor([3, 4], dtype=torch.int32)
+    scale = (nope_dim + rope_dim) ** -0.5
+
+    for sink_shape in ((1,), (heads,)):
+        sink = torch.randn(*sink_shape, generator=g, dtype=torch.bfloat16) * 2.0
+        out, lse = flash_mla_with_kvcache(
+            q=q, k_cache=k_cache, block_table=None, cache_seqlens=None,
+            head_dim_v=d_v, softmax_scale=scale, indices=indices,
+            topk_length=topk_length, attn_sink=sink,
+        )
+        ref_out, ref_lse = _v32_sparse_decode_ref(
+            q, nope_fp8, scales, rope, indices, d_v, scale,
+            topk_length=topk_length, attn_sink=sink,
+        )
+        assert (out.float() - ref_out.float()).abs().max().item() < 2e-2
+        assert (lse - ref_lse).abs().max().item() < 1e-4
+
+
+def test_fp8_v32_no_rope_auto_infer_and_validation():
+    from sgl_kernel.flash_mla import flash_mla_with_kvcache
+    from sgl_kernel.flash_mla_fp8_emu import sparse_decode
+
+    g = torch.Generator().manual_seed(13)
+    pages, page_size = 2, 8
+    bs, seqlen, heads, nope_dim, d_v = 1, 1, 4, 512, 512
+    nope_fp8 = torch.randn(pages, page_size, 1, nope_dim, generator=g).to(torch.float8_e4m3fn)
+    scales = torch.rand(pages, page_size, 1, 4, generator=g) * 0.5 + 0.1
+    k_cache = _pack_v32_fp8_cache(nope_fp8, scales, rope_bf16=None)
+    assert k_cache.shape[-1] == 528
+
+    q = torch.randn(bs, seqlen, heads, nope_dim, generator=g).to(torch.bfloat16)
+    indices = torch.tensor([[[0, 2, 5, -1]]], dtype=torch.int32)
+    scale = nope_dim ** -0.5
+
+    out, lse = flash_mla_with_kvcache(
+        q=q, k_cache=k_cache, block_table=None, cache_seqlens=None,
+        head_dim_v=d_v, softmax_scale=scale, indices=indices,
+    )
+    ref_out, ref_lse = _v32_sparse_decode_ref(q, nope_fp8, scales, None, indices, d_v, scale)
+    assert (out.float() - ref_out.float()).abs().max().item() < 2e-2
+    assert (lse - ref_lse).abs().max().item() < 1e-4
+
+    try:
+        sparse_decode(q, k_cache, indices, d_v, scale, None, "V32_NO_ROPE", attn_sink=torch.zeros(3))
+        raise AssertionError("expected ValueError for mismatched sink width")
+    except ValueError as exc:
+        assert "sink width" in str(exc)
+
+    try:
+        flash_mla_with_kvcache(
+            q=q, k_cache=k_cache, block_table=None, cache_seqlens=None,
+            head_dim_v=d_v, softmax_scale=scale, indices=indices,
+            descale_q=torch.ones(1),
+        )
+        raise AssertionError("expected NotImplementedError for descale_q")
+    except NotImplementedError:
+        pass
+
 if __name__ == "__main__":
     sys.exit(main())
