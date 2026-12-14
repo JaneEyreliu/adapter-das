@@ -15,7 +15,6 @@ without the native wheel (tier tests, emu bring-up).
 
 from __future__ import annotations
 
-import importlib
 import logging
 
 LOG = logging.getLogger("hcu.adapter")
@@ -26,6 +25,7 @@ _TARGET_MODULE = "sglang.srt.model_executor.model_runner"
 def install(_he=None) -> None:
     from hcu_adapter.infra import hcu_env
     from hcu_adapter.infra import registry
+    from hcu_adapter.infra import post_import
 
     mode, _src = hcu_env.resolve("HCU_REQUIRE_NATIVE")
     required = str(mode).strip().lower() not in ("", "0", "off", "none", "false")
@@ -40,9 +40,6 @@ def install(_he=None) -> None:
         "sgl_kernel ops are registered (ninja-JIT fallback not "
         "tolerated); HCU_REQUIRE_NATIVE=0 downgrades to warning",
     )
-
-    orig_import = importlib.import_module
-    patched = [False]
 
     def _check() -> None:
         from sgl_kernel._native import native_available
@@ -66,26 +63,26 @@ def install(_he=None) -> None:
             raise RuntimeError(message)
         LOG.warning("%s", message)
 
-    def _import(name, *args, **kwargs):
-        mod = orig_import(name, *args, **kwargs)
-        if name == _TARGET_MODULE and not patched[0]:
-            patched[0] = True
-            runner_cls = getattr(mod, "ModelRunner", None)
-            if runner_cls is not None and not getattr(
-                runner_cls, "_hcu_native_ops_gated", False
-            ):
-                runner_cls._hcu_native_ops_gated = True
-                orig_init = runner_cls.__init__
+    def _arm(mod) -> None:
+        runner_cls = getattr(mod, "ModelRunner", None)
+        if runner_cls is None or getattr(
+            runner_cls, "_hcu_native_ops_gated", False
+        ):
+            return
+        runner_cls._hcu_native_ops_gated = True
+        orig_init = runner_cls.__init__
 
-                def _init(self, *args, **kwargs):
-                    _check()
-                    return orig_init(self, *args, **kwargs)
+        def _init(self, *args, **kwargs):
+            _check()
+            return orig_init(self, *args, **kwargs)
 
-                runner_cls.__init__ = _init
-                LOG.warning(
-                    "HCU adapter: native-ops serve gate armed (%s)",
-                    "required" if required else "warn-only", extra={"once_per_service": True},
-                )
-        return mod
+        runner_cls.__init__ = _init
+        LOG.warning(
+            "HCU adapter: native-ops serve gate armed (%s)",
+            "required" if required else "warn-only", extra={"once_per_service": True},
+        )
 
-    importlib.import_module = _import
+    # Upstream loads model_runner with a plain ``import`` statement, which
+    # never calls importlib.import_module; the post-import watch fires for
+    # every import path, and at once if the module is already loaded.
+    post_import.on_module_loaded(_TARGET_MODULE, _arm)

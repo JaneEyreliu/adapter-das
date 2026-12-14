@@ -3,8 +3,12 @@
 """HCU_DUMP_LAYERS per-layer debug capture (2026-10-16)
 
 Extracted verbatim from bridges/sglang.py install() under layout
-governance 2026-11-18; zero logic change. Section notes below as #
-comments (glue-numerics strips comments only).
+governance 2026-11-18. Section notes below as # comments (glue-numerics
+strips comments only). 2026-12-03: the model-class patch is armed by
+``infra.post_import``; the former importlib.import_module swap only saw
+the model registry's own import_module calls (and sat, with the whole
+bridge body, inside an ``except`` branch that ran solely when the
+eager glm4_moe probe import failed).
 """
 from __future__ import annotations
 
@@ -27,15 +31,11 @@ def install(_he=None) -> None:
     if hcu_env.enabled("HCU_DUMP_LAYERS"):
         # NOTE: importing sglang model modules HERE fails — their deep chains
         # (glm4_moe -> deepseek_v2 -> dsa_backend -> `import deep_gemm`)
-        # depend on bridges installed further down this file. Instead the
-        # registration below wraps importlib.import_module and patches the
-        # model class when sglang's model loader imports it naturally (the
+        # depend on bridges installed further down this file. So the
+        # registration below watches the import system and patches the model
+        # class when sglang's model loader brings the module in naturally (the
         # one moment where the whole stack is guaranteed importable).
         try:
-            import sglang.srt.models.glm4_moe as _g4m  # may fail; see note
-        except Exception:
-            _g4m = None
-
             _dump = {
                 "cur": {},
                 "rank": None,
@@ -173,24 +173,12 @@ def install(_he=None) -> None:
                     if cls is not None:
                         cls.__init__ = _hcu_dump_init(cls.__init__)
 
-            import importlib as _imp
+            from hcu_adapter.infra import post_import
 
-            _orig_import_module = _imp.import_module
-
-            def _hcu_import_module(name, *a, **k):
-                mod = _orig_import_module(name, *a, **k)
-                try:
-                    _hcu_patch_model_module(mod)
-                except Exception:
-                    logging.getLogger("hcu.adapter").warning(
-                        "HCU adapter: layer dump model patch failed",
-                        exc_info=True,
-                    )
-                return mod
-
-            _imp.import_module = _hcu_import_module
-            if _g4m is not None:
-                _hcu_patch_model_module(_g4m)
+            # Fires for a plain `import` too (glm5_next_nextn.py pulls
+            # glm5_next in that way); at once if the module is already loaded.
+            for _name in _HCU_DUMP_TARGETS:
+                post_import.on_module_loaded(_name, _hcu_patch_model_module)
         except Exception:
             logging.getLogger("hcu.adapter").warning(
                 "HCU adapter: layer dump bridge not installed", exc_info=True

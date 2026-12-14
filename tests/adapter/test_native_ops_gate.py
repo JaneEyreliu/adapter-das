@@ -4,12 +4,16 @@
 """Serve-time native-ops hard gate (bridges/sglang_native_ops_gate.py).
 
 A server launch without native sgl_kernel ops must abort loudly instead of
-silently serving on runtime ninja JIT (2026-11-19 directive). The gate arms
-on the ModelRunner import and checks ``sgl_kernel._native.native_available``
-in ``ModelRunner.__init__``.
+silently serving on runtime ninja JIT (2026-11-19 directive). The gate is
+armed through ``infra.post_import`` and checks
+``sgl_kernel._native.native_available`` in ``ModelRunner.__init__``.
+
+These tests cover the armed gate's verdicts on a module that is already in
+``sys.modules`` (the callback then runs inside ``install()`` itself). The
+arming on a plain ``import`` statement -- the path launch_server takes --
+is pinned in test_post_import_sites.py.
 """
 
-import importlib
 import sys
 import types
 
@@ -18,7 +22,6 @@ import pytest
 import hcu_adapter.bridges.sglang_native_ops_gate as gate
 
 TARGET = "sglang.srt.model_executor.model_runner"
-_PRISTINE_IMPORT = importlib.import_module  # before any gate install
 
 
 def _fresh_runner():
@@ -39,18 +42,11 @@ def runner_module(monkeypatch):
     return mod
 
 
-def _arm(runner_module, *, env=None):
-    """Fresh class -> install -> trigger arming THROUGH the new wrapper."""
-    if env is not None:
-        import os
-
-        os.environ["HCU_REQUIRE_NATIVE"] = env
+def _arm(runner_module):
+    """Fresh class -> install. The module is already loaded, so the watch
+    dispatches inside install(): nothing else has to import it."""
     runner_module.ModelRunner = _fresh_runner()
     gate.install()
-    importlib.import_module(TARGET)  # current attr IS the new wrapper: arms
-    importlib.import_module = _PRISTINE_IMPORT
-    if env is not None:
-        del os.environ["HCU_REQUIRE_NATIVE"]
 
 
 def _set_native(monkeypatch, available: bool):
@@ -62,7 +58,15 @@ def _set_native(monkeypatch, available: bool):
 @pytest.fixture()
 def armed(runner_module):
     _arm(runner_module)
-    yield runner_module
+    return runner_module
+
+
+def test_install_arms_a_loaded_module_without_any_import_call(armed):
+    # The defect class this gate belonged to: a hook that waits for its
+    # module to come through importlib.import_module never sees a plain
+    # `import`. Loaded first or imported later, the class must be wrapped.
+    assert armed.ModelRunner._hcu_native_ops_gated is True
+    assert armed.ModelRunner.__init__.__name__ == "_init"
 
 
 def test_launch_aborts_without_native(armed, monkeypatch):
@@ -85,3 +89,12 @@ def test_env0_downgrades_to_warning(runner_module, monkeypatch, caplog):
         runner = runner_module.ModelRunner()  # must NOT raise
     assert runner.started
     assert any("native sgl_kernel ops" in r.message for r in caplog.records)
+
+
+def test_double_install_keeps_a_single_wrapper(runner_module, monkeypatch):
+    # The scheduler process installs once, a re-run of the install chain must
+    # not stack a second check on the same class.
+    _arm(runner_module)
+    wrapped = runner_module.ModelRunner.__init__
+    gate.install()
+    assert runner_module.ModelRunner.__init__ is wrapped

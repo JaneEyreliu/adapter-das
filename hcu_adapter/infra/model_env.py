@@ -20,7 +20,9 @@ single-arm design never firing in real launches:
   on and boot dies with "Unsupported dsa_topk_backend ... TORCH").
 * ModelRunner.__init__ hook (backstop) — covers API-style launches with no
   argv; the original importlib.import_module wrapper idea silently missed
-  the launch path (static ``import`` statements never call it).
+  the launch path (static ``import`` statements never call it), so since
+  2026-12-03 the hook is armed by ``infra.post_import`` (a meta-path
+  post-import watch that sees every import path).
 
 Rules (each logged once at apply time):
 * has_indexer (config exposes index_kpool / indexer-head keys anywhere in
@@ -45,7 +47,6 @@ Gated by env HCU_MODEL_ENV (default on, =0 opts out).
 
 from __future__ import annotations
 
-import importlib
 import json
 import logging
 import os
@@ -186,6 +187,7 @@ def install() -> None:
     ModelRunner hook as an API-launch backstop."""
     from . import registry
     from . import hcu_env
+    from . import post_import
 
     mode, _src = hcu_env.resolve("HCU_MODEL_ENV")
     if str(mode).lower() in ("off", "0", "none", "false", ""):
@@ -207,38 +209,31 @@ def install() -> None:
     except Exception:
         logger.warning("hcu model-env: argv sniff failed", exc_info=True)
 
-    orig_import = importlib.import_module
-    patched = [False]
+    def _arm(mod) -> None:
+        runner_cls = getattr(mod, "ModelRunner", None)
+        if runner_cls is None or getattr(
+            runner_cls, "_hcu_model_env_patched", False
+        ):
+            return
+        runner_cls._hcu_model_env_patched = True
+        orig_init = runner_cls.__init__
 
-    def _import(name, *a, **k):
-        mod = orig_import(name, *a, **k)
-        global _APPLIED
-        if name == _TARGET_MODULE and not patched[0]:
-            patched[0] = True
-            runner_cls = getattr(mod, "ModelRunner", None)
-            if runner_cls is not None and not getattr(
-                runner_cls, "_hcu_model_env_patched", False
-            ):
-                runner_cls._hcu_model_env_patched = True
-                orig_init = runner_cls.__init__
-
-                def _init(self, *args, **kwargs):
-                    cfg = args[0] if args else kwargs.get("model_config")
-                    try:
-                        if cfg is not None:
-                            apply_model_env(cfg)
-                    except Exception:
-                        logger.warning(
-                            "hcu model-env: derive failed", exc_info=True
-                        )
-                    return orig_init(self, *args, **kwargs)
-
-                runner_cls.__init__ = _init
-                logger.info(
-                    "HCU adapter: model-env ModelRunner backstop armed"
-                    " (HCU_MODEL_ENV=0 opts out)"
+        def _init(self, *args, **kwargs):
+            cfg = args[0] if args else kwargs.get("model_config")
+            try:
+                if cfg is not None:
+                    apply_model_env(cfg)
+            except Exception:
+                logger.warning(
+                    "hcu model-env: derive failed", exc_info=True
                 )
-        return mod
+            return orig_init(self, *args, **kwargs)
 
-    importlib.import_module = _import
+        runner_cls.__init__ = _init
+        logger.info(
+            "HCU adapter: model-env ModelRunner backstop armed"
+            " (HCU_MODEL_ENV=0 opts out)"
+        )
+
+    post_import.on_module_loaded(_TARGET_MODULE, _arm)
 

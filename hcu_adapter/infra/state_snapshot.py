@@ -32,7 +32,6 @@ Path: HCU_STATE_SNAPSHOT_PATH (default /root/state_snap.jsonl).
 
 from __future__ import annotations
 
-import importlib
 import json
 import logging
 import os
@@ -367,54 +366,47 @@ def install() -> None:
         return
     _SNAP = _Snap()
 
-    # clear witness + zero hook land when the pool module imports naturally
-    orig_import = importlib.import_module
-    _pool_patched = [False]
+    def _patch_pool(mod) -> None:
+        # clear witness lands when the pool module is loaded
+        _SNAP.install_clear_witness()
 
-    def _import(name, *a, **k):
-        mod = orig_import(name, *a, **k)
-        try:
-            if name == _POOL_MODULE and not _pool_patched[0]:
-                _pool_patched[0] = True
-                _SNAP.install_clear_witness()
-                if _SNAP.zero_mode:
-                    # pools exist by the time memory_pool is imported? no --
-                    # defer hook registration to first forward instead
-                    pass
-            if name == _TARGET_MODULE and not getattr(
-                mod, "_hcu_state_snap_patched", False
-            ):
-                mod._hcu_state_snap_patched = True
-                for cls_name in _TARGET_CLASSES:
-                    cls = getattr(mod, cls_name, None)
-                    if cls is None:
-                        continue
-                    orig_fwd = cls.forward
+    def _patch_model(mod) -> None:
+        if getattr(mod, "_hcu_state_snap_patched", False):
+            return
+        mod._hcu_state_snap_patched = True
+        for cls_name in _TARGET_CLASSES:
+            cls = getattr(mod, cls_name, None)
+            if cls is None:
+                continue
+            orig_fwd = cls.forward
 
-                    def _fwd(self, *args, **kwargs):
-                        try:
-                            fb = _find_forward_batch(args, kwargs)
-                            if fb is not None:
-                                _SNAP.snap(fb)
-                                if _SNAP.zero_mode:
-                                    _SNAP.zero_now(fb)
-                        except Exception:
-                            logger.warning(
-                                "hcu state-snap: snapshot failed", exc_info=True
-                            )
-                        return orig_fwd(self, *args, **kwargs)
-
-                    cls.forward = _fwd
-                    print(
-                        f"[HCU state-snap] patched {cls_name}.forward "
-                        f"-> {os.path.basename(_SNAP.path)}",
-                        flush=True,
+            def _fwd(self, *args, _orig=orig_fwd, **kwargs):
+                try:
+                    fb = _find_forward_batch(args, kwargs)
+                    if fb is not None:
+                        _SNAP.snap(fb)
+                        if _SNAP.zero_mode:
+                            _SNAP.zero_now(fb)
+                except Exception:
+                    logger.warning(
+                        "hcu state-snap: snapshot failed", exc_info=True
                     )
-        except Exception:
-            logger.warning("hcu state-snap: patch failed", exc_info=True)
-        return mod
+                return _orig(self, *args, **kwargs)
 
-    importlib.import_module = _import
+            cls.forward = _fwd
+            print(
+                f"[HCU state-snap] patched {cls_name}.forward "
+                f"-> {os.path.basename(_SNAP.path)}",
+                flush=True,
+            )
+
+    # Both modules arrive by plain ``import`` statements in upstream code;
+    # the post-import watch sees that path (an importlib.import_module
+    # swap never did, and the probe stayed unarmed on real launches).
+    from . import post_import
+
+    post_import.on_module_loaded(_POOL_MODULE, _patch_pool)
+    post_import.on_module_loaded(_TARGET_MODULE, _patch_model)
     print(
         f"[HCU state-snap] installed (path={_SNAP.path}, zero={_SNAP.zero_mode or 'off'})",
         flush=True,
