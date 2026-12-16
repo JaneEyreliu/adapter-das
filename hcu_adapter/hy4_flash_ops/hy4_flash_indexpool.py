@@ -837,3 +837,141 @@ def window_indices(positions, pages, row_to_batch, ragged_offsets, window, topk)
     )
     return out
 
+
+@triton.jit
+def _gather_k_bf16_kernel(
+    pages_ptr,  # [NP] int32 for one request
+    buf_ptr,  # [num_kpages, buf_page_stride] uint8
+    buf_page_stride,
+    out_k_ptr,  # [G, 128] bf16
+    num_pages,
+    G,
+    RATIO: tl.constexpr,
+    PAGE: tl.constexpr,
+    BLOCK_G: tl.constexpr,
+):
+    """Gather one request's pooled FP8 keys and FP32 scales once into
+    contiguous scaled BF16 [G, 128] for lightop.mqa_logits."""
+    gb = tl.program_id(0)
+    groups = gb * BLOCK_G + tl.arange(0, BLOCK_G)
+    live = groups < G
+    tok = groups * RATIO
+    page_col = tl.minimum(tok // 64, num_pages - 1)
+    page = tl.load(pages_ptr + page_col, mask=live, other=0).to(tl.int64)
+    slot = page * 64 + tok % 64
+    kpage = slot // PAGE
+    krow = slot % PAGE
+    kbase = buf_ptr + kpage * buf_page_stride
+    d = tl.arange(0, 128)
+    k = (
+        tl.load(
+            kbase[:, None] + krow[:, None] * 128 + d[None, :],
+            mask=live[:, None],
+            other=0,
+        )
+        .to(tl.float8e4nv, bitcast=True)
+        .to(tl.float32)
+    )
+    ks = tl.load(
+        (kbase + PAGE * 128 + krow * 4).to(tl.pointer_type(tl.float32)),
+        mask=live,
+        other=0.0,
+    )
+    k_scaled = (k * ks[:, None]).to(tl.bfloat16)
+    tl.store(
+        out_k_ptr + groups[:, None].to(tl.int64) * 128 + d[None, :],
+        k_scaled,
+        mask=live[:, None],
+    )
+
+
+def indexpool_gather_k_bf16(req_pages, index_buf, page_size, num_groups):
+    """Gather one request's pooled keys [num_groups, 128] as scaled BF16."""
+    out = torch.empty((num_groups, 128), dtype=torch.bfloat16, device=index_buf.device)
+    if num_groups == 0:
+        return out
+    _gather_k_bf16_kernel[(triton.cdiv(num_groups, 64),)](
+        req_pages.contiguous(),
+        index_buf,
+        index_buf.stride(0),
+        out,
+        req_pages.shape[0],
+        num_groups,
+        RATIO=4,
+        PAGE=page_size,
+        BLOCK_G=64,
+        num_warps=4,
+    )
+    return out
+
+
+@triton.jit
+def _drop_min_512_to_511_kernel(
+    logits_ptr,
+    idx512_ptr,
+    out_val_ptr,
+    out_idx_ptr,
+    G,
+    logits_stride,
+    out_val_stride,
+    out_idx_stride,
+):
+    """Convert exact top-512 ragged indices into exact top-511 (values, indices)
+    by dropping the single minimum element (or an invalid -1/-inf slot)."""
+    r = tl.program_id(0)
+    j = tl.arange(0, 512)
+    idx = tl.load(idx512_ptr + r.to(tl.int64) * 512 + j)
+    valid = (idx >= 0) & (idx < G)
+    safe_idx = tl.where(valid, idx, 0).to(tl.int64)
+    val = tl.load(
+        logits_ptr + r.to(tl.int64) * logits_stride + safe_idx,
+        mask=valid,
+        other=-float("inf"),
+    )
+    val = tl.where(valid, val, -float("inf"))
+    min_pos = tl.argmin(val, axis=0)
+    last_idx = tl.load(idx512_ptr + r.to(tl.int64) * 512 + 511)
+    last_valid = (last_idx >= 0) & (last_idx < G)
+    last_safe = tl.where(last_valid, last_idx, 0).to(tl.int64)
+    last_val = tl.load(
+        logits_ptr + r.to(tl.int64) * logits_stride + last_safe,
+        mask=last_valid,
+        other=-float("inf"),
+    )
+    last_val = tl.where(last_valid, last_val, -float("inf"))
+    is_min = j == min_pos
+    final_idx = tl.where(is_min, last_idx, idx)
+    final_val = tl.where(is_min, last_val, val)
+    final_ok = (final_idx >= 0) & (final_idx < G) & (final_val > -float("inf"))
+    out_idx = tl.where(final_ok, final_idx, 0).to(tl.int64)
+    out_val = tl.where(final_ok, final_val, -float("inf"))
+    keep = j < 511
+    tl.store(out_idx_ptr + r.to(tl.int64) * out_idx_stride + j, out_idx, mask=keep)
+    tl.store(out_val_ptr + r.to(tl.int64) * out_val_stride + j, out_val, mask=keep)
+
+
+def indexpool_topk_511(logits, lengths_i32, zero_offsets_i32, idx512_buf, out_val, out_idx):
+    """Exact unordered top-511 via lightop.topk_transform_ragged_v2(512) + drop min."""
+    import lightop
+
+    rows, num_groups = logits.shape
+    if rows == 0:
+        return out_val, out_idx
+    lightop.topk_transform_ragged_v2(
+        logits,
+        lengths_i32,
+        out_offsets=zero_offsets_i32,
+        out_indices=idx512_buf,
+    )
+    _drop_min_512_to_511_kernel[(rows,)](
+        logits,
+        idx512_buf,
+        out_val,
+        out_idx,
+        num_groups,
+        logits.stride(0),
+        out_val.stride(0),
+        out_idx.stride(0),
+        num_warps=4,
+    )
+    return out_val, out_idx
