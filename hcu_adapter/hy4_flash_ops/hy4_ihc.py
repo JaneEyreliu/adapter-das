@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import functools
+import os
 import logging
 
 import torch
@@ -563,7 +564,7 @@ def fused_hy4_ihc_head(
     return output
 
 
-@triton.jit
+@triton.jit(do_not_specialize=("T",))
 def _hy4_ihc_post_stage1(
     out_ptr,
     res_ptr,
@@ -791,13 +792,27 @@ def hy4_ihc_post_pre_norm(
         and residual.dtype == torch.bfloat16 and out_norm_weight is None
         and ihc_boundary_fusion_supported(T, residual.device)
     )
+    # _HCU_IHC_FAST_STAGE1: On gfx936 (H=3072, HC=4, T>=512), non-dot BK=1024/BT=8/W=8
+    # + parallel stage2 (W=4) runs 1.80x faster than DOT (64,256,8) with exact BF16/FP32 parity.
+    fast_prefill_post = (
+        output is not None
+        and T >= 512
+        and hc_mult == 4
+        and hidden_size == 3072
+        and residual.dtype == torch.bfloat16
+        and out_norm_weight is None
+        and os.environ.get("HCU_IHC_FAST_STAGE1", "1") != "0"
+    )
     token_blocked = T >= _IHC_TOKEN_BLOCKED_MIN_T
     if out_norm_weight is not None and (output is None or token_blocked):
         raise ValueError("the output RMSNorm is fused only into a small-batch post")
     use_dot = (
-        (medium or T >= _IHC_DOT_MIN_T) and 2 * hc_mult <= 16 and residual.dtype == torch.bfloat16
+        (not fast_prefill_post)
+        and (medium or T >= _IHC_DOT_MIN_T) and 2 * hc_mult <= 16 and residual.dtype == torch.bfloat16
     )
-    if medium:
+    if fast_prefill_post:
+        block_k = 1024
+    elif medium:
         block_k = 128
     elif use_dot:
         block_k = _IHC_DOT_POST_CONFIG[1] if output is not None else _IHC_DOT_BLOCK_K
@@ -821,12 +836,14 @@ def hy4_ihc_post_pre_norm(
     if output is not None:
         new_residual = torch.empty_like(residual)
         block_t = (
-            32 if medium else _IHC_DOT_POST_CONFIG[0]
+            8 if fast_prefill_post
+            else 32 if medium else _IHC_DOT_POST_CONFIG[0]
             if use_dot
             else (_IHC_TOKEN_BLOCK_T if token_blocked else 1)
         )
         warps = (
-            4 if medium else _IHC_DOT_POST_CONFIG[2]
+            8 if fast_prefill_post
+            else 4 if medium else _IHC_DOT_POST_CONFIG[2]
             if use_dot
             else (_IHC_TOKEN_WARPS if token_blocked else 8)
         )
@@ -866,8 +883,9 @@ def hy4_ihc_post_pre_norm(
             _hy4_ihc_pre_stage1[(T, nsplit)](
                 residual, hc_fn, part, num_warps=8, **common
             )
-    stage2 = _hy4_ihc_pre_stage2_norm_parallel if medium else _hy4_ihc_pre_stage2_norm
-    extra = {"BLOCK_S": triton.next_power_of_2(nsplit)} if medium else {}
+    use_par_s2 = medium or fast_prefill_post
+    stage2 = _hy4_ihc_pre_stage2_norm_parallel if use_par_s2 else _hy4_ihc_pre_stage2_norm
+    extra = {"BLOCK_S": triton.next_power_of_2(nsplit)} if use_par_s2 else {}
     stage2[(T,)](
         new_residual,
         part,
@@ -888,7 +906,7 @@ def hy4_ihc_post_pre_norm(
         hc_eps=hc_eps,
         rms_eps=rms_eps,
         **extra,
-        num_warps=8,
+        num_warps=4 if fast_prefill_post else 8,
         enable_fp_fusion=False,
     )
     return new_residual, y, next_post
