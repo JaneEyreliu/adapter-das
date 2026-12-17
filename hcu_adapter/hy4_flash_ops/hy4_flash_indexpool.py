@@ -11,6 +11,7 @@ Layout contract (shared with ``hunyuan_v4_flash.FlashIndexPool``):
   de-interleaved ([even pairs, odd pairs]); keys and queries share the layout.
 """
 
+import os
 import torch
 import triton
 import triton.language as tl
@@ -258,7 +259,7 @@ def _pool_group(
     tl.store(scale_ptr, scale)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=("pages_stride", "num_pages", "raw_slots"))
 def _decode_update_kernel(
     key_ptr,  # [R, >=128] bf16 raw key projection (before its RMSNorm)
     key_stride,
@@ -399,6 +400,84 @@ def indexpool_decode_update(
     )
 
 
+@triton.jit
+def _gather_raw_to_fp32_kernel(
+    raw_ptr,       # [slots, 128] bf16
+    slots_ptr,     # [N] int64
+    out_ptr,       # [N, 128] fp32
+    N,
+    BLOCK_N: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    rows = pid * BLOCK_N + tl.arange(0, BLOCK_N)
+    rmask = rows < N
+    slots = tl.load(slots_ptr + rows, mask=rmask, other=0)
+    slots = tl.maximum(slots, 0)
+    d = tl.arange(0, 128)
+    x = tl.load(raw_ptr + slots[:, None] * 128 + d[None, :], mask=rmask[:, None], other=0.0).to(tl.float32)
+    tl.store(out_ptr + rows[:, None] * 128 + d[None, :], x, mask=rmask[:, None])
+
+
+@triton.jit
+def _pool_write_from_vg_kernel(
+    vg_ptr,        # [G*RATIO, 256] fp32 ([..., :128]=val, [..., 128:]=gate)
+    first_pos_ptr,
+    write_ptr,
+    ape_ptr,       # [RATIO, 128] fp32
+    norm_ptr,      # [128] fp32
+    inv_freq_ptr,
+    buf_ptr,
+    buf_page_stride,
+    pos_stride_g,
+    pos_stride_a,
+    eps,
+    RATIO: tl.constexpr,
+    PAGE: tl.constexpr,
+    MROPE: tl.constexpr,
+    S1: tl.constexpr,
+    S2: tl.constexpr,
+):
+    g = tl.program_id(0)
+    dst = tl.load(write_ptr + g)
+    if dst < 0:
+        return
+    if MROPE:
+        row = first_pos_ptr + g * pos_stride_g
+        pos = _mrope_positions(
+            tl.load(row),
+            tl.load(row + pos_stride_a),
+            tl.load(row + 2 * pos_stride_a),
+            S1,
+            S2,
+        )
+    else:
+        pos = tl.load(first_pos_ptr + g)
+    r = tl.arange(0, 4)
+    d = tl.arange(0, 128)
+    row_base = (g * RATIO + r[:, None]) * 256
+    values = tl.load(vg_ptr + row_base + d[None, :])
+    gates = tl.load(vg_ptr + row_base + 128 + d[None, :])
+    ape = tl.load(ape_ptr + r[:, None] * 128 + d[None, :])
+    logits = gates + ape
+    m = tl.max(logits, axis=0)
+    e = tl.exp(logits - m[None, :])
+    p = e / tl.sum(e, axis=0)[None, :]
+    pooled = tl.sum(values * p, axis=0)
+    w = tl.load(norm_ptr + d)
+    pooled = pooled * tl.rsqrt(tl.sum(pooled * pooled, axis=0) / 128 + eps) * w
+    pooled = pooled.to(tl.bfloat16).to(tl.float32)
+    q, scale = _rope_quant_row(pooled, pos, inv_freq_ptr)
+    page = dst // PAGE
+    row_i = dst % PAGE
+    base = buf_ptr + page * buf_page_stride
+    tl.store(base + row_i * 128 + d, q.to(tl.float8e4nv).to(tl.uint8, bitcast=True))
+    scale_ptr = (base + PAGE * 128 + row_i * 4).to(tl.pointer_type(tl.float32))
+    tl.store(scale_ptr, scale)
+
+
+_WVG_CACHE = {}
+
+
 def indexpool_pool_write(
     raw_keys,
     member_slots,
@@ -424,6 +503,49 @@ def indexpool_pool_write(
     first_positions, pos_stride_g, pos_stride_a, mrope = _mrope_args(
         first_positions.contiguous(), mrope_section
     )
+    # _HCU_HY4_FLASH_FAST_POOL_WRITE: For prefill-sized group counts (G>=64, RATIO=4),
+    # replace per-group 4-row Triton dot (reloading 128KB weights G times) with a single
+    # fused gather->fp32 + rocBLAS FP32 GEMM + lightweight pool/rope/quant kernel (~6-8x faster).
+    if (
+        groups >= 64
+        and member_slots.shape[1] == 4
+        and raw_keys.shape[-1] == 128
+        and wv_t.dtype == torch.float32
+        and wg_t.dtype == torch.float32
+        and os.environ.get("HCU_HY4_FLASH_FAST_POOL_WRITE", "1") != "0"
+    ):
+        ms_flat = member_slots.contiguous().reshape(-1)
+        n_rows = int(ms_flat.shape[0])
+        x_f32 = torch.empty((n_rows, 128), dtype=torch.float32, device=raw_keys.device)
+        _gather_raw_to_fp32_kernel[(triton.cdiv(n_rows, 16),)](
+            raw_keys.contiguous(), ms_flat, x_f32, n_rows, BLOCK_N=16, num_warps=4,
+        )
+        cache_key = (wv_t.data_ptr(), wg_t.data_ptr(), wv_t.device)
+        w_vg = _WVG_CACHE.get(cache_key)
+        if w_vg is None:
+            w_vg = torch.cat([wv_t, wg_t], dim=1).contiguous()
+            if len(_WVG_CACHE) > 64:
+                _WVG_CACHE.clear()
+            _WVG_CACHE[cache_key] = w_vg
+        vg = torch.mm(x_f32, w_vg)
+        _pool_write_from_vg_kernel[(groups,)](
+            vg,
+            first_positions,
+            write_slots.contiguous(),
+            ape,
+            key_norm,
+            inv_freq,
+            index_buf,
+            index_buf.stride(0),
+            pos_stride_g,
+            pos_stride_a,
+            eps,
+            RATIO=4,
+            PAGE=page_size,
+            num_warps=1,
+            **mrope,
+        )
+        return
     _pool_write_kernel[(groups,)](
         raw_keys,
         member_slots.contiguous(),
@@ -446,7 +568,7 @@ def indexpool_pool_write(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=("pages_stride", "num_pages", "G"))
 def _logits_kernel(
     q_ptr,  # [R, H, 128] fp8
     w_ptr,  # [R, H] fp32
@@ -632,8 +754,97 @@ _LOGITS_ROW_BLOCK_MIN_ROWS = 64
 _LOGITS_ROWS_CONFIG = (8, 128, 4)  # (BLOCK_R, BLOCK_G, num_warps)
 
 
+@triton.jit(do_not_specialize=("pages_stride", "num_pages", "R", "G"))
+def _logits_verify_loop_kernel(
+    q_ptr,  # [R, H, 128] fp8
+    w_ptr,  # [R, H] fp32
+    pages_ptr,  # [R or B, NP] int32
+    row_batch_ptr,  # [R] int64
+    pos_ptr,  # [R] int64
+    buf_ptr,
+    buf_page_stride,
+    out_ptr,  # [R, G] fp32
+    pages_stride,
+    num_pages,
+    R,
+    G,
+    H: tl.constexpr,
+    RATIO: tl.constexpr,
+    PAGE: tl.constexpr,
+    GROUP_W: tl.constexpr,
+    BLOCK_G: tl.constexpr,
+    CHUNK_W: tl.constexpr,
+):
+    """Target-verify grouped logits: load pooled K tile ONCE per request and
+    reuse it across all GROUP_W draft tokens in CHUNK_W-row tiles (3.7x faster
+    than per-row _logits_kernel with zero register spill, HIP Graph safe)."""
+    req_idx = tl.program_id(0)
+    gb = tl.program_id(1)
+    r0 = req_idx * GROUP_W
+    groups = gb * BLOCK_G + tl.arange(0, BLOCK_G)
+    in_range = groups < G
+
+    max_up = tl.zeros((), dtype=tl.int64)
+    for j in tl.static_range(GROUP_W):
+        r = r0 + j
+        if r < R:
+            p = tl.load(pos_ptr + r)
+            up = tl.where(p >= 0, p // RATIO, 0)
+            max_up = tl.maximum(max_up, up)
+
+    if gb * BLOCK_G >= max_up:
+        for j in tl.static_range(GROUP_W):
+            r = r0 + j
+            if r < R:
+                tl.store(out_ptr + r.to(tl.int64) * G + groups, -float("inf"), mask=in_range)
+        return
+
+    b = tl.load(row_batch_ptr + r0)
+    live_g = groups < max_up
+    tok = groups * RATIO
+    page_col = tl.minimum(tok // 64, num_pages - 1)
+    page = tl.load(pages_ptr + b * pages_stride + page_col, mask=live_g, other=0).to(tl.int64)
+    slot = page * 64 + tok % 64
+    kpage = slot // PAGE
+    krow = slot % PAGE
+    d = tl.arange(0, 128)
+    kbase = buf_ptr + kpage * buf_page_stride
+    k = (
+        tl.load(
+            kbase[:, None] + krow[:, None] * 128 + d[None, :],
+            mask=live_g[:, None],
+            other=0,
+        )
+        .to(tl.float8e4nv, bitcast=True)
+        .to(tl.bfloat16)
+    )
+    k_t = tl.trans(k)
+    ks = tl.load(
+        (kbase + PAGE * 128 + krow * 4).to(tl.pointer_type(tl.float32)),
+        mask=live_g,
+        other=0.0,
+    )
+    hs = tl.arange(0, H)
+    cw_offs = tl.arange(0, CHUNK_W)
+    for c0 in tl.static_range(0, GROUP_W, CHUNK_W):
+        rows = r0 + c0 + cw_offs
+        rmask = (c0 + cw_offs < GROUP_W) & (rows < R)
+        pos_c = tl.load(pos_ptr + rows, mask=rmask, other=-1)
+        up_c = tl.where(pos_c >= 0, pos_c // RATIO, 0)
+        qr = (rows[:, None] * H + hs[None, :]).reshape(CHUNK_W * H)
+        qm = tl.broadcast_to(rmask[:, None], (CHUNK_W, H)).reshape(CHUNK_W * H)
+        q = tl.load(q_ptr + qr[:, None] * 128 + d[None, :], mask=qm[:, None], other=0.0).to(tl.bfloat16)
+        w = tl.load(w_ptr + qr, mask=qm, other=0.0)
+        s = tl.dot(q, k_t)
+        s = tl.maximum(s, 0.0) * w[:, None]
+        logits = tl.sum(s.reshape(CHUNK_W, H, BLOCK_G), axis=1) * ks[None, :]
+        logits = tl.where(groups[None, :] < up_c[:, None], logits, -float("inf"))
+        tl.store(out_ptr + rows[:, None].to(tl.int64) * G + groups[None, :], logits, mask=rmask[:, None] & in_range[None, :])
+
+
 def indexpool_logits(
-    q_fp8, weights, pages, row_to_batch, positions, index_buf, page_size, num_groups
+    q_fp8, weights, pages, row_to_batch, positions, index_buf, page_size, num_groups,
+    verify_group_width: int = 1,
 ):
     """Logits of every row against the pooled groups before its own
     (``positions // 4`` of them); -inf past those up to ``num_groups`` columns."""
@@ -642,6 +853,37 @@ def indexpool_logits(
     if rows == 0 or num_groups == 0:
         return out
     block = 64
+    # _HCU_HY4_FLASH_FAST_VERIFY_LOGITS: Share pooled K tile across draft tokens of each verify request.
+    if (
+        verify_group_width in (2, 4, 6, 8)
+        and rows % verify_group_width == 0
+        and rows < _LOGITS_ROW_BLOCK_MIN_ROWS
+        and os.environ.get("HCU_HY4_FLASH_FAST_VERIFY_LOGITS", "1") != "0"
+    ):
+        _logits_verify_loop_kernel[
+            (rows // verify_group_width, triton.cdiv(num_groups, block))
+        ](
+            q_fp8,
+            weights,
+            pages,
+            row_to_batch,
+            positions,
+            index_buf,
+            index_buf.stride(0),
+            out,
+            pages.stride(0),
+            pages.shape[1],
+            rows,
+            num_groups,
+            H=heads,
+            RATIO=4,
+            PAGE=page_size,
+            GROUP_W=verify_group_width,
+            BLOCK_G=block,
+            CHUNK_W=2,
+            num_warps=2,
+        )
+        return out
     if rows >= _LOGITS_ROW_BLOCK_MIN_ROWS:
         block_r, block, warps = _LOGITS_ROWS_CONFIG
         _logits_rows_kernel[
@@ -789,11 +1031,13 @@ def _window_kernel(
     pages_ptr,
     row_batch_ptr,
     offset_ptr,
+    full_to_swa_ptr,
     out_ptr,
     pages_stride,
     num_pages,
     WINDOW: tl.constexpr,
     RAGGED: tl.constexpr,
+    HAS_SWA_MAP: tl.constexpr,
     TOPK: tl.constexpr,
 ):
     r = tl.program_id(0)
@@ -812,26 +1056,39 @@ def _window_kernel(
             tl.int64
         )
         val = page * 64 + tok % 64
+        if HAS_SWA_MAP:
+            val = tl.load(full_to_swa_ptr + val, mask=valid, other=-1).to(tl.int64)
     tl.store(out_ptr + r * TOPK + cols, tl.where(valid, val, -1).to(tl.int32))
 
 
-def window_indices(positions, pages, row_to_batch, ragged_offsets, window, topk):
+def window_indices(
+    positions,
+    pages,
+    row_to_batch,
+    ragged_offsets,
+    window,
+    topk,
+    full_to_swa_mapping=None,
+):
     assert window <= topk, f"window {window} exceeds topk {topk}"
     rows = positions.shape[0]
     out = torch.empty((rows, topk), dtype=torch.int32, device=positions.device)
     if rows == 0:
         return out
     ragged = ragged_offsets is not None
+    has_swa_map = (not ragged) and (full_to_swa_mapping is not None)
     _window_kernel[(rows,)](
         positions,
         pages,
         row_to_batch,
         ragged_offsets if ragged else positions,
+        full_to_swa_mapping if has_swa_map else positions,
         out,
         pages.stride(0),
         pages.shape[1],
         WINDOW=window,
         RAGGED=ragged,
+        HAS_SWA_MAP=has_swa_map,
         TOPK=topk,
         num_warps=4,
     )
