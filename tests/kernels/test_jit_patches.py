@@ -11,9 +11,8 @@ Covered here (the patches with numericMBOL semantics):
 - dot_product.cuh: bf16 dot-product accumulation after fp32x2 binding
   rewrite — vs torch fp32 reference (the biggest numeric risk: the patch
   touches the accumulation itself).
-- fused_store_index_cache.cuh: pack_fp8 delegate — packed fp8x2 ring
-  must match the DTK __hip_cvt_float2_to_fp8x2 reference bit-for-bit on
-  the clip range.
+- fused_store_index_cache.cuh: pack_fp8 delegate — CPU emulation of
+  E4M3FN saturation before conversion. Native packing needs device tests.
 - warp reduce<T> widening + rope/concat_mla patches are mechanically
   identity rewrites (receiver retyping / .x/.y reads degenerating to the
   same lvalues) — their gate is compile + the upstream kernel e2e, plus
@@ -66,23 +65,19 @@ def test_pack_fp8_delegate():
     builtin clamp — hence the upstream clip before convert is load-bearing
     and must survive the rewrite).
     """
-    try:
-        import aiter  # noqa: F401
-    except ImportError:
-        print("SKIP pack_fp8 delegate (aiter not importable on this host)")
-        return
-    from aiter.ops.triton import kernel as _k  # noqa: F401  (unused; import check only)
-
-    # The delegate preserves: clip(d): |x|<=448 → cvt(RNE). Emulate both
-    # arms in torch fp32 and compare bit patterns through float8_e4m3fn.
+    # This CPU contract only needs Torch. AITER is optional and its Triton
+    # module layout is unrelated to the HIP delegate.
     x = (torch.randn(4096) * 700).clamp(-1000, 1000)
+    x[:4] = torch.tensor([-1000.0, -448.0, 448.0, 1000.0])
     clips = x.clamp(-448.0, 448.0)
     ref = clips.to(torch.float8_e4m3fn).to(torch.float32)
     # delegate must NOT change the clip constants (448 == kFP8E4M3Max here)
     assert float(torch.finfo(torch.float8_e4m3fn).max) == 448.0
     # and saturation must be finite (no inf leaking from out-of-range input
     # because clip already ran — semantic property the delegate preserves)
-    assert not ref.isinf().any().item()
+    assert torch.isfinite(ref).all().item()
+    assert (ref[x >= 448] == 448).all().item()
+    assert (ref[x <= -448] == -448).all().item()
     print("PASS pack_fp8 delegate contract (clip⇒finite e4m3, max=448)")
 
 
