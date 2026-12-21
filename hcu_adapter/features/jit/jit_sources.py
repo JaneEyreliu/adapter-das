@@ -30,6 +30,10 @@ _TRANSFORMS = (
 )
 _MARKER = "_hcu_jit_input_binding"
 _DISPATCH = "_hcu_jit_input_dispatch"
+# nvcc's denormal switch, as sglang's kernel specs name it (rope.py, deep_select.py). The
+# DTK driver stops on it ("dcc: error: unsupported option '--ftz=false'"), and keeping
+# denormals is its default: the switch asks for nothing the build would not do without it.
+_NVCC_KEEP_DENORMALS = ("--ftz=false", "-ftz=false")
 
 
 def _digest(data):
@@ -275,6 +279,13 @@ def bind(resolver, loader, source_root, bundle):
             if root_include in includes:
                 includes.insert(includes.index(root_include) + 1, str(bundle / "cuda-headers"))
             fields["include_paths"] = tuple(includes)
+            kept = tuple(flag for flag in fields["cuda_cflags"] if flag not in _NVCC_KEEP_DENORMALS)
+            if len(kept) != len(fields["cuda_cflags"]):
+                LOG.warning(
+                    "HCU adapter: jit: dropping the nvcc denormal switch the DTK driver rejects: %s",
+                    sorted(set(fields["cuda_cflags"]) - set(kept)),
+                )
+            fields["cuda_cflags"] = kept
             return build_spec(**fields)
 
         load = _original(loader, dict(

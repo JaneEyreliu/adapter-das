@@ -102,6 +102,7 @@ PER_PROCESS = {
     "features/dsa/dsa_mqa_logits_emu.py _warn_once msg",
     "features/dsv4/dsv4_silu_fused_quant.py _hcu_silu_fused_quant HCU silu fused-quant route MISS (once): ",
     "features/gdn/gdn_cutedsl_fallback.py install HCU adapter: gdn CuTeDSL fallback skippe",
+    "features/jit/jit_sources.py bind HCU adapter: jit: dropping the nvcc deno",
     "hook_aliases.py install HCU hook alias optimization: native help",
     "hook_aliases.py install HCU hook alias optimization: source chan",
     "hook_aliases.py install HCU hook alias optimization: unsupported",
