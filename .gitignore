@@ -20,3 +20,7 @@ nul
 /dist/
 build/
 *.egg-info/
+
+# hipify products (torch's ROCm flow generates the .hip beside the .cu)
+csrc/**/*.hip
+sgl_kernel/csrc/*.hip
