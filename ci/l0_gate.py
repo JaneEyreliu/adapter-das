@@ -4,8 +4,10 @@
 
 """L0 structural gate -- the no-GPU, no-deps, seconds-fast CI tier.
 
-Runs on any machine (cloud runner, laptop, container). Verifies
-the invariants that historically broke us (see docs/ci.md):
+Runs on any machine (cloud runner, laptop, container) and judges the
+checkout: an adapter installed in the image never shadows the tree (see
+use_source_tree). Verifies the invariants that historically broke us
+(see docs/ci.md):
 
   HARD (exit 1 on violation)
     1. every .py parses (ast)                      -- catches half-edited MRs
@@ -736,13 +738,29 @@ def check_dual_dist_packaging(r):
 # ---------------------------------------------------------------------------
 
 
+def use_source_tree():
+    """Make ``hcu_adapter`` resolve to this checkout for the rest of the process.
+
+    An installed adapter ships sitecustomize.py, so in the CI image the
+    site-packages ``hcu_adapter`` is already in sys.modules when the gate
+    starts. Those cached modules answer registry-ops and the tier-matrix check
+    with the installed wheel's BACKEND_CATALOG: the 2026-12-23 nightly failed
+    both on a consistent tree because the image pre-installed the previous
+    wheel and #312's new op was "unknown". The gate judges the checkout.
+    """
+    sys.path.insert(0, ROOT)
+    for name in [n for n in sys.modules
+                 if n == "hcu_adapter" or n.startswith("hcu_adapter.")]:
+        del sys.modules[name]
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--strict", action="store_true",
                     help="treat warnings as failures")
     args = ap.parse_args()
 
-    sys.path.insert(0, ROOT)
+    use_source_tree()
     r = Report()
     n_py = check_py_syntax(r)
     n_sh = check_shell_lf(r)

@@ -31,7 +31,13 @@ GENERIC_KEYS = {"status", "note", "env", "default", "impl", "envs", "candidates"
 
 
 def load_catalog():
+    # An installed adapter's sitecustomize has already imported the
+    # site-packages ``hcu_adapter`` in the CI image; the matrix renders the
+    # checkout's catalog (same rule as ci/l0_gate.py: use_source_tree).
     sys.path.insert(0, str(ROOT))
+    for name in [n for n in sys.modules
+                 if n == "hcu_adapter" or n.startswith("hcu_adapter.")]:
+        del sys.modules[name]
     from hcu_adapter.infra.hcu_config import BACKEND_CATALOG
 
     return BACKEND_CATALOG
