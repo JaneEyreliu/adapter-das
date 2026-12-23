@@ -774,6 +774,7 @@ def _logits_verify_loop_kernel(
     GROUP_W: tl.constexpr,
     BLOCK_G: tl.constexpr,
     CHUNK_W: tl.constexpr,
+    USE_FP8_DOT: tl.constexpr = False,
 ):
     """Target-verify grouped logits: load pooled K tile ONCE per request and
     reuse it across all GROUP_W draft tokens in CHUNK_W-row tiles (3.7x faster
@@ -809,15 +810,12 @@ def _logits_verify_loop_kernel(
     krow = slot % PAGE
     d = tl.arange(0, 128)
     kbase = buf_ptr + kpage * buf_page_stride
-    k = (
-        tl.load(
-            kbase[:, None] + krow[:, None] * 128 + d[None, :],
-            mask=live_g[:, None],
-            other=0,
-        )
-        .to(tl.float8e4nv, bitcast=True)
-        .to(tl.bfloat16)
-    )
+    k_fp8 = tl.load(
+        kbase[:, None] + krow[:, None] * 128 + d[None, :],
+        mask=live_g[:, None],
+        other=0,
+    ).to(tl.float8e4nv, bitcast=True)
+    k = k_fp8 if USE_FP8_DOT else k_fp8.to(tl.bfloat16)
     k_t = tl.trans(k)
     ks = tl.load(
         (kbase + PAGE * 128 + krow * 4).to(tl.pointer_type(tl.float32)),
@@ -833,7 +831,8 @@ def _logits_verify_loop_kernel(
         up_c = tl.where(pos_c >= 0, pos_c // RATIO, 0)
         qr = (rows[:, None] * H + hs[None, :]).reshape(CHUNK_W * H)
         qm = tl.broadcast_to(rmask[:, None], (CHUNK_W, H)).reshape(CHUNK_W * H)
-        q = tl.load(q_ptr + qr[:, None] * 128 + d[None, :], mask=qm[:, None], other=0.0).to(tl.bfloat16)
+        q_raw = tl.load(q_ptr + qr[:, None] * 128 + d[None, :], mask=qm[:, None], other=0.0)
+        q = q_raw if USE_FP8_DOT else q_raw.to(tl.bfloat16)
         w = tl.load(w_ptr + qr, mask=qm, other=0.0)
         s = tl.dot(q, k_t)
         s = tl.maximum(s, 0.0) * w[:, None]
@@ -860,8 +859,14 @@ def indexpool_logits(
         and rows < _LOGITS_ROW_BLOCK_MIN_ROWS
         and os.environ.get("HCU_HY4_FLASH_FAST_VERIFY_LOGITS", "1") != "0"
     ):
+        v_block = int(os.environ.get("SGLANG_HCU_INDEXPOOL_LOGITS_BLOCK_G", str(block)))
+        v_chunk = int(os.environ.get("SGLANG_HCU_INDEXPOOL_LOGITS_CHUNK_W", "2"))
+        if v_chunk > verify_group_width:
+            v_chunk = verify_group_width
+        v_warps = int(os.environ.get("SGLANG_HCU_INDEXPOOL_LOGITS_WARPS", "2"))
+        v_fp8 = os.environ.get("SGLANG_HCU_INDEXPOOL_LOGITS_FP8_DOT", "0") == "1"
         _logits_verify_loop_kernel[
-            (rows // verify_group_width, triton.cdiv(num_groups, block))
+            (rows // verify_group_width, triton.cdiv(num_groups, v_block))
         ](
             q_fp8,
             weights,
@@ -879,9 +884,10 @@ def indexpool_logits(
             RATIO=4,
             PAGE=page_size,
             GROUP_W=verify_group_width,
-            BLOCK_G=block,
-            CHUNK_W=2,
-            num_warps=2,
+            BLOCK_G=v_block,
+            CHUNK_W=v_chunk,
+            USE_FP8_DOT=v_fp8,
+            num_warps=v_warps,
         )
         return out
     if rows >= _LOGITS_ROW_BLOCK_MIN_ROWS:
@@ -1232,3 +1238,301 @@ def indexpool_topk_511(logits, lengths_i32, zero_offsets_i32, idx512_buf, out_va
         num_warps=4,
     )
     return out_val, out_idx
+
+
+@triton.jit(do_not_specialize=("pages_stride", "num_pages", "raw_slots"))
+def _verify_update_kernel(
+    key_ptr,  # [B*WIDTH, >=128] bf16 raw key projection (before its RMSNorm)
+    key_stride,
+    key_norm_ptr,  # [128] bf16 RMSNorm weight of the raw key
+    key_eps,
+    out_loc_ptr,  # [B*WIDTH] this step's KV slot of each row
+    seqlen_ptr,  # [B] int32 sequence length BEFORE this verify block (starts)
+    pages_ptr,  # [B*WIDTH, NP] int32 64-token page table
+    pages_stride,
+    num_pages,
+    raw_ptr,  # [slots, 128] bf16 raw keys
+    raw_slots,
+    wv_ptr,
+    wg_ptr,
+    ape_ptr,
+    norm_ptr,
+    inv_freq_ptr,
+    buf_ptr,
+    buf_page_stride,
+    xyz_ptr,  # [slots, 3] int32 MRoPE positions per KV slot (MROPE only)
+    eps,
+    WIDTH: tl.constexpr,
+    NUM_G: tl.constexpr,
+    RATIO: tl.constexpr,
+    PAGE: tl.constexpr,
+    MROPE: tl.constexpr,
+    S1: tl.constexpr,
+    S2: tl.constexpr,
+):
+    """Target-verify fused cache update: for each request b, RMSNorm + store
+    all WIDTH raw keys into raw_ptr, barrier within the workgroup, then pool
+    every group completed by this verify block (skipping dead groups)."""
+    b = tl.program_id(0)
+    d = tl.arange(0, 128)
+    w_kn = tl.load(key_norm_ptr + d).to(tl.float32)
+    base_r = b * WIDTH
+    for t in tl.static_range(WIDTH):
+        r = base_r + t
+        x = tl.load(key_ptr + r * key_stride + d).to(tl.float32)
+        key = x * tl.rsqrt(tl.sum(x * x, axis=0) / 128 + key_eps) * w_kn
+        slot = tl.load(out_loc_ptr + r).to(tl.int64)
+        slot = tl.minimum(tl.maximum(slot, 0), raw_slots - 1)
+        tl.store(raw_ptr + slot * 128 + d, key.to(tl.bfloat16))
+    tl.debug_barrier()
+    out_loc_0 = tl.load(out_loc_ptr + base_r).to(tl.int64)
+    if out_loc_0 == 0:
+        return
+    start = tl.load(seqlen_ptr + b).to(tl.int64)
+    rows = tl.arange(0, 16)
+    live = rows < RATIO
+    g0 = start // RATIO
+    end_pos = start + WIDTH
+    for g_idx in tl.static_range(NUM_G):
+        group = g0 + g_idx
+        if (group + 1) * RATIO <= end_pos:
+            first = group * RATIO
+            tok = first + tl.where(live, rows, 0)
+            safe_tok = tl.maximum(tok, 0)
+            page_col = tl.minimum(safe_tok // 64, num_pages - 1)
+            page = tl.load(
+                pages_ptr + base_r * pages_stride + page_col,
+                mask=live,
+                other=0,
+            ).to(tl.int64)
+            slots = tl.minimum(tl.maximum(page * 64 + safe_tok % 64, 0), raw_slots - 1)
+            dst = tl.sum(tl.where(rows == 0, slots, 0), axis=0)
+            if MROPE:
+                rope_pos = _mrope_positions(
+                    tl.load(xyz_ptr + dst * 3),
+                    tl.load(xyz_ptr + dst * 3 + 1),
+                    tl.load(xyz_ptr + dst * 3 + 2),
+                    S1,
+                    S2,
+                )
+            else:
+                rope_pos = first
+            _pool_group(
+                raw_ptr,
+                slots,
+                live,
+                rope_pos,
+                dst,
+                wv_ptr,
+                wg_ptr,
+                ape_ptr,
+                norm_ptr,
+                inv_freq_ptr,
+                buf_ptr,
+                buf_page_stride,
+                eps,
+                PAGE,
+            )
+
+
+def indexpool_verify_update(
+    raw_key_proj,
+    key_norm_weight,
+    key_eps,
+    out_loc,
+    seq_lens,
+    pages,
+    raw_keys,
+    wv_t,
+    wg_t,
+    ape,
+    key_norm,
+    eps,
+    inv_freq,
+    index_buf,
+    page_size,
+    batch_size: int,
+    rope_xyz=None,
+    mrope_section=None,
+):
+    """Fused target-verify IndexPool update: 1 kernel replaces token_key_norm +
+    raw_buf index_put + _verify_pool_groups (~26 micro-kernels) + _pool_write_kernel."""
+    rows = raw_key_proj.shape[0]
+    if rows == 0 or batch_size <= 0:
+        return
+    assert raw_key_proj.stride(1) == 1
+    assert rows % batch_size == 0
+    width = rows // batch_size
+    mrope = mrope_section is not None
+    _verify_update_kernel[(batch_size,)](
+        raw_key_proj,
+        raw_key_proj.stride(0),
+        key_norm_weight,
+        key_eps,
+        out_loc,
+        seq_lens,
+        pages,
+        pages.stride(0),
+        pages.shape[1],
+        raw_keys,
+        raw_keys.shape[0],
+        wv_t,
+        wg_t,
+        ape,
+        key_norm,
+        inv_freq,
+        index_buf,
+        index_buf.stride(0),
+        rope_xyz if mrope else raw_keys,
+        eps,
+        WIDTH=width,
+        NUM_G=width // 4 + 1,
+        RATIO=4,
+        PAGE=page_size,
+        MROPE=mrope,
+        S1=mrope_section[1] if mrope else 0,
+        S2=mrope_section[2] if mrope else 0,
+        num_warps=4,
+    )
+
+
+@triton.jit(do_not_specialize=("pages_stride", "num_pages", "G", "logits_stride"))
+def _drop_min_512_and_expand_kernel(
+    logits_ptr,
+    idx512_ptr,
+    pos_ptr,
+    pages_ptr,
+    row_batch_ptr,
+    offset_ptr,
+    out_ptr,
+    G,
+    logits_stride,
+    pages_stride,
+    num_pages,
+    RAGGED: tl.constexpr,
+    RATIO: tl.constexpr,
+    TOPK: tl.constexpr,
+):
+    """Fused drop-min (512 -> 511) + expand (511 groups -> 2044 tokens + own group -> 2048).
+    Eliminates intermediate val/idx tensors, 1 kernel launch/layer, and 4x redundant page gathers."""
+    r = tl.program_id(0)
+    pos = tl.load(pos_ptr + r)
+    upper = tl.where(pos >= 0, pos // RATIO, 0)
+    b = tl.load(row_batch_ptr + r)
+    off = 0
+    if RAGGED:
+        off = tl.load(offset_ptr + r)
+
+    cols = tl.arange(0, TOPK)
+    tl.store(out_ptr + r.to(tl.int64) * TOPK + cols, tl.full((TOPK,), -1, tl.int32))
+    tl.debug_barrier()
+
+    j = tl.arange(0, 512)
+    idx = tl.load(idx512_ptr + r.to(tl.int64) * 512 + j)
+    v512 = (idx >= 0) & (idx < G)
+    safe_idx = tl.where(v512, idx, 0).to(tl.int64)
+    val = tl.load(
+        logits_ptr + r.to(tl.int64) * logits_stride + safe_idx,
+        mask=v512,
+        other=-float("inf"),
+    )
+    val = tl.where(v512, val, -float("inf"))
+    min_pos = tl.argmin(val, axis=0)
+    last_idx = tl.load(idx512_ptr + r.to(tl.int64) * 512 + 511)
+    last_valid = (last_idx >= 0) & (last_idx < G)
+    last_safe = tl.where(last_valid, last_idx, 0).to(tl.int64)
+    last_val = tl.load(
+        logits_ptr + r.to(tl.int64) * logits_stride + last_safe,
+        mask=last_valid,
+        other=-float("inf"),
+    )
+    last_val = tl.where(last_valid, last_val, -float("inf"))
+    is_min = j == min_pos
+    group = tl.where(is_min, last_idx, idx).to(tl.int64)
+    fval = tl.where(is_min, last_val, val)
+    valid = (j < 511) & (fval > -float("inf")) & (group >= 0) & (group < G) & (group < upper)
+    dst = tl.cumsum(valid.to(tl.int32), axis=0) - 1
+    n_hist = tl.sum(valid.to(tl.int32), axis=0)
+
+    # All RATIO=4 tokens of a group lie inside the same 64-token page: 1 gather instead of 4.
+    tok0 = group * RATIO
+    if RAGGED:
+        base_slot = off + tok0
+    else:
+        page = tl.load(
+            pages_ptr + b * pages_stride + tl.minimum(tok0 // 64, num_pages - 1),
+            mask=valid,
+            other=0,
+        ).to(tl.int64)
+        base_slot = page * 64 + (tok0 % 64)
+    for o in tl.static_range(RATIO):
+        tl.store(
+            out_ptr + r.to(tl.int64) * TOPK + dst * RATIO + o,
+            (base_slot + o).to(tl.int32),
+            mask=valid,
+        )
+
+    # Tail: query's own group up to pos (also all in the same 64-token page).
+    t = tl.arange(0, RATIO)
+    tok = upper * RATIO + t
+    live = (pos >= 0) & (tok <= pos)
+    if RAGGED:
+        tail_v = off + tok
+    else:
+        t_tok0 = upper * RATIO
+        t_page = tl.load(
+            pages_ptr + b * pages_stride + tl.minimum(t_tok0 // 64, num_pages - 1),
+            mask=(pos >= 0),
+            other=0,
+        ).to(tl.int64)
+        tail_v = t_page * 64 + (t_tok0 % 64) + t
+    tl.store(
+        out_ptr + r.to(tl.int64) * TOPK + n_hist * RATIO + t,
+        tail_v.to(tl.int32),
+        mask=live,
+    )
+
+
+def indexpool_topk_511_expand(
+    logits,
+    lengths_i32,
+    zero_offsets_i32,
+    idx512_buf,
+    positions,
+    pages,
+    row_to_batch,
+    ragged_offsets,
+    topk,
+):
+    """Exact unordered top-511 + expand in 2 kernels (lightop topk512 + fused drop-min+expand)."""
+    import lightop
+
+    rows, num_groups = logits.shape
+    out = torch.empty((rows, topk), dtype=torch.int32, device=positions.device)
+    if rows == 0:
+        return out
+    lightop.topk_transform_ragged_v2(
+        logits,
+        lengths_i32,
+        out_offsets=zero_offsets_i32,
+        out_indices=idx512_buf,
+    )
+    ragged = ragged_offsets is not None
+    _drop_min_512_and_expand_kernel[(rows,)](
+        logits,
+        idx512_buf,
+        positions,
+        pages,
+        row_to_batch,
+        ragged_offsets if ragged else positions,
+        out,
+        num_groups,
+        logits.stride(0),
+        pages.stride(0),
+        pages.shape[1],
+        RAGGED=ragged,
+        RATIO=4,
+        TOPK=topk,
+        num_warps=4,
+    )
+    return out
