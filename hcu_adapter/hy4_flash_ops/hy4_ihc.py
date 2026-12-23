@@ -7,6 +7,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
 
 logger = logging.getLogger(__name__)
 
@@ -666,6 +667,101 @@ def _hy4_ihc_post_stage1(
         )
 
 
+@triton.jit(do_not_specialize=("T",))
+def _hy4_ihc_post_stage1_nospill(
+    out_ptr,
+    out2_ptr,
+    res_ptr,
+    post_ptr,
+    new_res_ptr,
+    fn_ptr,
+    part_ptr,
+    out_w_ptr,
+    T,
+    out_eps,
+    HIDDEN: tl.constexpr,
+    K_TOTAL: tl.constexpr,
+    HC_MULT: tl.constexpr,
+    HC_POW2: tl.constexpr,
+    NSPLIT: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    PART_STRIDE: tl.constexpr,
+    OUT_NORM: tl.constexpr,
+    CHUNK_H: tl.constexpr,
+    HAS_OUT2: tl.constexpr = False,
+):
+    """Decode/verify stage 1 for small-to-medium T (12..64) with zero-spill chunked
+    output RMSNorm reduction (avoids materializing [BLOCK_T, BLOCK_H] in registers)."""
+    pid_t = tl.program_id(0)
+    pid_s = tl.program_id(1)
+    t_offs = (pid_t * BLOCK_T + tl.arange(0, BLOCK_T)).to(tl.int64)
+    t_mask = t_offs < T
+    k_offs = pid_s * BLOCK_K + tl.arange(0, BLOCK_K)
+    k_mask = k_offs < K_TOTAL
+    mask = t_mask[:, None] & k_mask[None, :]
+    stream = (pid_s * BLOCK_K) // HIDDEN
+    d_offs = pid_s * BLOCK_K - stream * HIDDEN + tl.arange(0, BLOCK_K)
+    gate = tl.load(post_ptr + t_offs * HC_MULT + stream, mask=t_mask, other=0.0)[
+        :, None
+    ]
+    out = tl.load(
+        out_ptr + t_offs[:, None] * HIDDEN + d_offs[None, :],
+        mask=mask,
+        other=0.0,
+    ).to(tl.float32)
+    if HAS_OUT2:
+        out2 = tl.load(
+            out2_ptr + t_offs[:, None] * HIDDEN + d_offs[None, :],
+            mask=mask,
+            other=0.0,
+        ).to(tl.float32)
+        out = (out + out2).to(new_res_ptr.dtype.element_ty).to(tl.float32)
+    if OUT_NORM:
+        ss = tl.zeros((BLOCK_T,), dtype=tl.float32)
+        for h0 in tl.static_range(0, HIDDEN, CHUNK_H):
+            ho = h0 + tl.arange(0, CHUNK_H)
+            row = tl.load(
+                out_ptr + t_offs[:, None] * HIDDEN + ho[None, :],
+                mask=t_mask[:, None],
+                other=0.0,
+            ).to(tl.float32)
+            if HAS_OUT2:
+                row2 = tl.load(
+                    out2_ptr + t_offs[:, None] * HIDDEN + ho[None, :],
+                    mask=t_mask[:, None],
+                    other=0.0,
+                ).to(tl.float32)
+                row = (row + row2).to(new_res_ptr.dtype.element_ty).to(tl.float32)
+            ss += tl.sum(row * row, axis=1)
+        inv = tl.rsqrt(ss / HIDDEN + out_eps)
+        w = tl.load(out_w_ptr + d_offs, mask=k_mask, other=0.0).to(tl.float32)
+        out = (out * inv[:, None] * w[None, :]).to(new_res_ptr.dtype.element_ty)
+        out = out.to(tl.float32)
+    res = tl.load(
+        res_ptr + t_offs[:, None] * K_TOTAL + k_offs[None, :], mask=mask, other=0.0
+    ).to(tl.float32)
+    new_res = (gate * out + res).to(new_res_ptr.dtype.element_ty)
+    tl.store(
+        new_res_ptr + t_offs[:, None] * K_TOTAL + k_offs[None, :], new_res, mask=mask
+    )
+
+    x_tile = new_res.to(tl.float32)
+    base = part_ptr + (t_offs * NSPLIT + pid_s) * PART_STRIDE
+    tl.store(base, tl.sum(x_tile * x_tile, axis=1), mask=t_mask)
+    for m in tl.static_range(HC_MULT):
+        w_pre = tl.load(fn_ptr + m * K_TOTAL + k_offs, mask=k_mask, other=0.0)
+        w_post = tl.load(
+            fn_ptr + (HC_MULT + m) * K_TOTAL + k_offs, mask=k_mask, other=0.0
+        )
+        tl.store(base + 1 + m, tl.sum(x_tile * w_pre[None, :], axis=1), mask=t_mask)
+        tl.store(
+            base + 1 + HC_POW2 + m,
+            tl.sum(x_tile * w_post[None, :], axis=1),
+            mask=t_mask,
+        )
+
+
 @triton.jit
 def _hy4_ihc_pre_stage2_norm(
     x_ptr,
@@ -686,6 +782,9 @@ def _hy4_ihc_pre_stage2_norm(
     norm_eps: tl.constexpr,
     hc_eps: tl.constexpr,
     rms_eps: tl.constexpr,
+    yq_ptr,
+    ys_ptr,
+    EMIT_INT8: tl.constexpr = False,
 ):
     """Stage 2 over the whole hidden row, then the following RMSNorm."""
     pid_t = tl.program_id(0).to(tl.int64)
@@ -723,11 +822,19 @@ def _hy4_ihc_pre_stage2_norm(
     y = y.to(y_ptr.dtype.element_ty).to(tl.float32)
     inv = tl.rsqrt(tl.sum(y * y, axis=0) / hidden_size + rms_eps)
     w = tl.load(w_ptr + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+    normed = (y * inv * w).to(y_ptr.dtype.element_ty)
     tl.store(
         y_ptr + pid_t * hidden_size + d_offs,
-        (y * inv * w).to(y_ptr.dtype.element_ty),
+        normed,
         mask=d_mask,
     )
+    if EMIT_INT8:
+        n_f32 = tl.where(d_mask, normed.to(tl.float32), 0.0)
+        amax = tl.maximum(tl.max(tl.abs(n_f32), axis=0), 1e-10)
+        inv_s = 127.0 / amax
+        q_i8 = libdevice.nearbyint(n_f32 * inv_s).to(tl.int8)
+        tl.store(yq_ptr + pid_t * hidden_size + d_offs, q_i8, mask=d_mask)
+        tl.store(ys_ptr + pid_t, amax / 127.0)
 
 
 # From this many tokens, stage 1 runs its hc_fn dot products on tensor cores
@@ -756,7 +863,7 @@ def ihc_fuses_out_norm(num_tokens: int) -> bool:
 
 
 def hy4_ihc_post_pre_norm(
-    output: torch.Tensor | None,
+    output: torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None,
     residual: torch.Tensor,
     post: torch.Tensor | None,
     hc_fn: torch.Tensor,
@@ -769,7 +876,8 @@ def hy4_ihc_post_pre_norm(
     rms_eps: float,
     out_norm_weight: torch.Tensor | None = None,
     out_norm_eps: float = 0.0,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    emit_int8: bool = False,
+):
     """iHC post (when `output` is given) + iHC pre + RMSNorm in two launches.
 
     Returns (new residual, normalized block input, new post gates). Without
@@ -785,6 +893,10 @@ def hy4_ihc_post_pre_norm(
     y = torch.empty((T, hidden_size), dtype=residual.dtype, device=residual.device)
     next_post = torch.empty((T, hc_mult), dtype=torch.float32, device=residual.device)
     if T == 0:
+        if emit_int8:
+            yq = torch.empty((0, hidden_size), dtype=torch.int8, device=residual.device)
+            ys = torch.empty((0, 1), dtype=torch.float32, device=residual.device)
+            return residual, y, next_post, (yq, ys)
         return residual, y, next_post
 
     medium = (
@@ -803,15 +915,29 @@ def hy4_ihc_post_pre_norm(
         and out_norm_weight is None
         and os.environ.get("HCU_IHC_FAST_STAGE1", "1") != "0"
     )
+    # _HCU_IHC_FAST_DECODE_POST: On gfx936 (H=3072, HC=4, 12<=T<=64), chunked-out-norm
+    # BK=512 / BT=4 (with out_norm) or BT=8 (without out_norm) + parallel stage2 runs
+    # 1.49x-1.67x faster at T=48 by eliminating [BT, 4096] register spills and sharing hc_fn.
+    fast_decode_post = (
+        output is not None
+        and (12 <= T <= 64 or (isinstance(output, tuple) and 1 <= T <= 64))
+        and hc_mult == 4
+        and hidden_size == 3072
+        and residual.dtype == torch.bfloat16
+        and os.environ.get("HCU_IHC_FAST_DECODE_POST", "1") != "0"
+    )
     token_blocked = T >= _IHC_TOKEN_BLOCKED_MIN_T
     if out_norm_weight is not None and (output is None or token_blocked):
         raise ValueError("the output RMSNorm is fused only into a small-batch post")
     use_dot = (
         (not fast_prefill_post)
+        and (not fast_decode_post)
         and (medium or T >= _IHC_DOT_MIN_T) and 2 * hc_mult <= 16 and residual.dtype == torch.bfloat16
     )
     if fast_prefill_post:
         block_k = 1024
+    elif fast_decode_post:
+        block_k = 512
     elif medium:
         block_k = 128
     elif use_dot:
@@ -834,37 +960,66 @@ def hy4_ihc_post_pre_norm(
         enable_fp_fusion=False,
     )
     if output is not None:
+        output2 = None
+        if isinstance(output, tuple):
+            output, output2 = output
         new_residual = torch.empty_like(residual)
-        block_t = (
-            8 if fast_prefill_post
-            else 32 if medium else _IHC_DOT_POST_CONFIG[0]
-            if use_dot
-            else (_IHC_TOKEN_BLOCK_T if token_blocked else 1)
-        )
-        warps = (
-            8 if fast_prefill_post
-            else 4 if medium else _IHC_DOT_POST_CONFIG[2]
-            if use_dot
-            else (_IHC_TOKEN_WARPS if token_blocked else 8)
-        )
-        _hy4_ihc_post_stage1[(triton.cdiv(T, block_t), nsplit)](
-            output.contiguous(),
-            residual,
-            post.contiguous(),
-            new_residual,
-            hc_fn,
-            part,
-            out_norm_weight if out_norm_weight is not None else hc_fn,
-            T,
-            out_norm_eps,
-            HIDDEN=hidden_size,
-            BLOCK_T=block_t,
-            OUT_NORM=out_norm_weight is not None,
-            BLOCK_H=triton.next_power_of_2(hidden_size),
-            USE_DOT=use_dot,
-            num_warps=warps,
-            **common,
-        )
+        if fast_decode_post:
+            block_t = 4 if out_norm_weight is not None else 8
+            out_c = output.contiguous()
+            out2_c = output2.contiguous() if output2 is not None else out_c
+            _hy4_ihc_post_stage1_nospill[(triton.cdiv(T, block_t), nsplit)](
+                out_c,
+                out2_c,
+                residual,
+                post.contiguous(),
+                new_residual,
+                hc_fn,
+                part,
+                out_norm_weight if out_norm_weight is not None else hc_fn,
+                T,
+                out_norm_eps,
+                HIDDEN=hidden_size,
+                BLOCK_T=block_t,
+                OUT_NORM=out_norm_weight is not None,
+                CHUNK_H=512,
+                HAS_OUT2=output2 is not None,
+                num_warps=4,
+                **common,
+            )
+        else:
+            if output2 is not None:
+                output = output + output2
+            block_t = (
+                8 if fast_prefill_post
+                else 32 if medium else _IHC_DOT_POST_CONFIG[0]
+                if use_dot
+                else (_IHC_TOKEN_BLOCK_T if token_blocked else 1)
+            )
+            warps = (
+                8 if fast_prefill_post
+                else 4 if medium else _IHC_DOT_POST_CONFIG[2]
+                if use_dot
+                else (_IHC_TOKEN_WARPS if token_blocked else 8)
+            )
+            _hy4_ihc_post_stage1[(triton.cdiv(T, block_t), nsplit)](
+                output.contiguous(),
+                residual,
+                post.contiguous(),
+                new_residual,
+                hc_fn,
+                part,
+                out_norm_weight if out_norm_weight is not None else hc_fn,
+                T,
+                out_norm_eps,
+                HIDDEN=hidden_size,
+                BLOCK_T=block_t,
+                OUT_NORM=out_norm_weight is not None,
+                BLOCK_H=triton.next_power_of_2(hidden_size),
+                USE_DOT=use_dot,
+                num_warps=warps,
+                **common,
+            )
     else:
         new_residual = residual
         if token_blocked or medium:
@@ -883,9 +1038,15 @@ def hy4_ihc_post_pre_norm(
             _hy4_ihc_pre_stage1[(T, nsplit)](
                 residual, hc_fn, part, num_warps=8, **common
             )
-    use_par_s2 = medium or fast_prefill_post
+    use_par_s2 = medium or fast_prefill_post or fast_decode_post
     stage2 = _hy4_ihc_pre_stage2_norm_parallel if use_par_s2 else _hy4_ihc_pre_stage2_norm
     extra = {"BLOCK_S": triton.next_power_of_2(nsplit)} if use_par_s2 else {}
+    if emit_int8:
+        yq = torch.empty((T, hidden_size), dtype=torch.int8, device=residual.device)
+        ys = torch.empty((T, 1), dtype=torch.float32, device=residual.device)
+    else:
+        yq = y
+        ys = next_post
     stage2[(T,)](
         new_residual,
         part,
@@ -905,10 +1066,15 @@ def hy4_ihc_post_pre_norm(
         norm_eps=norm_eps,
         hc_eps=hc_eps,
         rms_eps=rms_eps,
+        yq_ptr=yq,
+        ys_ptr=ys,
+        EMIT_INT8=emit_int8,
         **extra,
-        num_warps=4 if fast_prefill_post else 8,
+        num_warps=4 if (fast_prefill_post or fast_decode_post) else 8,
         enable_fp_fusion=False,
     )
+    if emit_int8:
+        return new_residual, y, next_post, (yq, ys)
     return new_residual, y, next_post
 
 
@@ -933,6 +1099,9 @@ def _hy4_ihc_pre_stage2_norm_parallel(
     norm_eps: tl.constexpr,
     hc_eps: tl.constexpr,
     rms_eps: tl.constexpr,
+    yq_ptr,
+    ys_ptr,
+    EMIT_INT8: tl.constexpr = False,
     BLOCK_S: tl.constexpr = 32,
 ):
     pid_t = tl.program_id(0).to(tl.int64)
@@ -973,9 +1142,17 @@ def _hy4_ihc_pre_stage2_norm_parallel(
     y = y.to(y_ptr.dtype.element_ty).to(tl.float32)
     inv = tl.rsqrt(tl.sum(y * y, axis=0) / hidden_size + rms_eps)
     w = tl.load(w_ptr + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+    normed = (y * inv * w).to(y_ptr.dtype.element_ty)
     tl.store(
         y_ptr + pid_t * hidden_size + d_offs,
-        (y * inv * w).to(y_ptr.dtype.element_ty),
+        normed,
         mask=d_mask,
     )
+    if EMIT_INT8:
+        n_f32 = tl.where(d_mask, normed.to(tl.float32), 0.0)
+        amax = tl.maximum(tl.max(tl.abs(n_f32), axis=0), 1e-10)
+        inv_s = 127.0 / amax
+        q_i8 = libdevice.nearbyint(n_f32 * inv_s).to(tl.int8)
+        tl.store(yq_ptr + pid_t * hidden_size + d_offs, q_i8, mask=d_mask)
+        tl.store(ys_ptr + pid_t, amax / 127.0)
 
