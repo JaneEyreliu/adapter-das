@@ -174,7 +174,7 @@ def install():
         return x.dim() == 2 and x.is_contiguous() and x.shape[0] > 0
 
     # ---- rowwise: lightop (explicit) then aiter, 15x on the hot path ----
-    def _rowwise(x, dtype=None):
+    def _quantize_rows(x, dtype):
         dtype = dtype or fp8_dtype
         if dtype != fp8_dtype or not _plain(x):
             return _torch_rowwise(x, dtype)   # upstream semantics, inline
@@ -198,12 +198,30 @@ def install():
                 _once("rowwise")
         return _torch_rowwise(x, dtype)
 
+    def _rowwise(x, dtype=None, *, output_q=None, output_s=None):
+        q, scales = _quantize_rows(x, dtype)
+        if output_q is not None:
+            q = output_q.copy_(q)
+        if output_s is not None:
+            scales = output_s.copy_(scales)
+        return q, scales
+
     # ---- group: plain arm -> lightop/aiter; fused whole-row -> vendor ---
     def _group_sg(x, group_size, eps=1e-10, column_major_scales=False,
                   scale_tma_aligned=False, scale_ue8m0=False,
-                  fuse_silu_and_mul=False, masked_m=None):
+                  fuse_silu_and_mul=False, masked_m=None, *,
+                  output_q=None, output_s=None):
         plain = not (column_major_scales or scale_tma_aligned
                      or scale_ue8m0 or masked_m is not None)
+        if (plain and not fuse_silu_and_mul and x.dim() == 2
+                and group_size == x.shape[-1]
+                and (output_q is None or output_q.dtype == fp8_dtype)):
+            return _rowwise(x, output_q=output_q, output_s=output_s)
+        if output_q is not None or output_s is not None:
+            return sg(x, group_size, eps=eps, column_major_scales=column_major_scales,
+                      scale_tma_aligned=scale_tma_aligned, scale_ue8m0=scale_ue8m0,
+                      fuse_silu_and_mul=fuse_silu_and_mul, masked_m=masked_m,
+                      output_q=output_q, output_s=output_s)
         if column_major_scales and not scale_tma_aligned \
                 and not scale_ue8m0 and not fuse_silu_and_mul \
                 and masked_m is None and _plain(x) \
@@ -228,9 +246,6 @@ def install():
                 except Exception:
                     _once("fused")
         elif plain and not fuse_silu_and_mul \
-                and group_size == x.shape[-1] and x.dim() == 2:
-            return _rowwise(x)  # upstream whole-row shortcut target
-        elif plain and not fuse_silu_and_mul \
                 and _plain(x) and x.shape[-1] % group_size == 0:
             if lightop_group is not None:
                 try:
@@ -249,18 +264,30 @@ def install():
 
     def _group_raw(x, group_size, eps=1e-10, dtype=None,
                    column_major_scales=False, scale_tma_aligned=False,
-                   scale_ue8m0=False):
+                   scale_ue8m0=False, *, output_q=None, output_s=None):
         dtype = dtype or fp8_dtype
         plain = not (column_major_scales or scale_tma_aligned
                      or scale_ue8m0)
+        if (plain and dtype == fp8_dtype and _plain(x) and group_size == x.shape[-1]
+                and (output_q is None or output_q.dtype == fp8_dtype)):
+            return _rowwise(x, output_q=output_q, output_s=output_s)
+        if output_q is not None or output_s is not None:
+            # On the CUDA platform seam both names may point to the SG
+            # wrapper, which does not accept the raw kernel's dtype keyword.
+            if raw is sg and dtype == fp8_dtype:
+                return sg(x, group_size, eps=eps, column_major_scales=column_major_scales,
+                          scale_tma_aligned=scale_tma_aligned, scale_ue8m0=scale_ue8m0,
+                          output_q=output_q, output_s=output_s)
+            return raw(x, group_size, eps=eps, dtype=dtype,
+                       column_major_scales=column_major_scales,
+                       scale_tma_aligned=scale_tma_aligned, scale_ue8m0=scale_ue8m0,
+                       output_q=output_q, output_s=output_s)
         if column_major_scales and not scale_tma_aligned \
                 and not scale_ue8m0 and _plain(x) \
                 and x.shape[-1] % group_size == 0:
             return _torch_group_column_major(x, group_size, eps, dtype)
         if plain and dtype == fp8_dtype and _plain(x) \
                 and x.shape[-1] % group_size == 0:
-            if group_size == x.shape[-1]:
-                return _rowwise(x)
             if lightop_group is not None:
                 try:
                     return _lightop_group_q(x, group_size, eps)
