@@ -367,3 +367,17 @@ print("CONFIG-DISCOVERY-OK")
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "CONFIG-DISCOVERY-OK" in result.stdout
+
+
+@pytest.mark.parametrize("dist", ["kernel_wheel", "adapter_wheel"])
+def test_linux_x86_sglang_runtime_has_video_fallback(request, dist):
+    requirements = _metadata(request.getfixturevalue(dist)).get_all("Requires-Dist")
+    decord = [r for r in map(Requirement, requirements) if r.name == "decord"]
+    assert len(decord) == 1
+    marker = decord[0].marker
+    assert marker is not None
+    env = {"sys_platform": "linux", "platform_machine": "x86_64"}
+    assert marker.evaluate({**env, "extra": "sglang-runtime"})
+    for extra in ("", "hcu-runtime", "sglang-diffusion"):
+        assert not marker.evaluate({**env, "extra": extra})
+    assert not marker.evaluate({**env, "extra": "sglang-runtime", "platform_machine": "aarch64"})
